@@ -1,0 +1,12 @@
+{
+  "model": "qwen/qwen3-8b",
+  "eval_data": "data/processed/sft_val_v1.jsonl",
+  "tag": "baseline",
+  "metrics": {
+    "n": 650,
+    "accuracy": 0.38461538461538464,
+    "format_think_pct": 0.007692307692307693,
+    "format_answer_pct": 0.9969230769230769,
+    "mean_score": 0.3696923076923072
+  }
+}
