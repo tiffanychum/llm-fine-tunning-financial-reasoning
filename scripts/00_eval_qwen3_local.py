@@ -2,27 +2,27 @@
 Qwen3-8B Local Baseline via OpenRouter  (no GPU required)
 =========================================================
 
-Calls qwen/qwen3-8b via the OpenRouter API to evaluate on the same
-sft_val_v1.jsonl test set used for SFT training.  Results are saved to
-results/baseline_qwen3/ and are directly comparable to the SFT model
-evaluated on Colab with scripts/00_eval_qwen3.py.
+Calls qwen/qwen3-8b via the OpenRouter API on the frozen test set. Useful as a
+quick look without a GPU. Do NOT compare it with the SFT score: the API serves
+different weights precision and token limits. For the before/after comparison, run
+scripts/00_eval_qwen3.py for both models.
 
 Usage:
     # Set your key first (one-time):
     export OPENROUTER_API_KEY=sk-or-...
 
-    # Full 650-example baseline (~30-60 min at 5 concurrent):
+    # Full baseline:
     python scripts/00_eval_qwen3_local.py
 
     # Quick sanity check (10 examples):
     python scripts/00_eval_qwen3_local.py --limit 10
 
-    # Resume if interrupted (already-completed questions are skipped):
+    # Resume if interrupted (already-completed examples are skipped):
     python scripts/00_eval_qwen3_local.py
 
 Output:
-    results/baseline_qwen3/scores.json      — metrics
-    results/baseline_qwen3/samples.jsonl    — per-example completions
+    results/baseline_qwen3_api_v2/scores.json      — metrics
+    results/baseline_qwen3_api_v2/samples.jsonl    — per-example completions
 """
 
 import argparse
@@ -37,12 +37,12 @@ from openai import AsyncOpenAI
 from tqdm.asyncio import tqdm as async_tqdm
 
 sys.path.insert(0, str(Path(__file__).parent))
-from utils import score_completion
+from utils import build_messages, compute_metrics, score_completion
 
 load_dotenv()
 
-VAL_DATA_PATH    = Path("data/processed/sft_val_v1.jsonl")
-RESULTS_DIR      = Path("results/baseline_qwen3")
+DATA_PATH        = Path("data/processed/sft_test_v2.jsonl")
+RESULTS_DIR      = Path("results/baseline_qwen3_api_v2")
 SAMPLES_PATH     = RESULTS_DIR / "samples.jsonl"
 SCORES_PATH      = RESULTS_DIR / "scores.json"
 
@@ -50,33 +50,22 @@ OPENROUTER_BASE  = "https://openrouter.ai/api/v1"
 # Qwen3-8B on OpenRouter  (instruct variant follows the system prompt better)
 DEFAULT_MODEL    = "qwen/qwen3-8b"
 
-# Fino1 system prompt — identical to 02_sft_qwen3.py and 00_eval_qwen3.py.
-# Must match training exactly so baseline and SFT scores are on the same distribution.
-SYSTEM_PROMPT = (
-    "You are a financial analyst expert. "
-    "You first think about the reasoning process as an internal monologue "
-    "and then provide the user with the answer. "
-    "Respond in the following format:\n"
-    "<think>\n...\n</think>\n<answer>\n...\n</answer>"
-)
-
-
 # ─────────────────────────────────────────────────────────────────────────────
 # Data
 # ─────────────────────────────────────────────────────────────────────────────
 
-def load_val_data(path: Path, limit: int | None = None) -> list[dict]:
+def load_eval_data(path: Path, limit: int | None = None) -> list[dict]:
     if not path.exists():
         raise FileNotFoundError(
-            f"Val data not found at {path}\n"
-            "Run:  WANDB_MODE=disabled python scripts/01_data_pipeline.py"
+            f"Eval data not found at {path}\n"
+            "Run:  python scripts/01_data_pipeline.py --from-v1"
         )
     with open(path, encoding="utf-8") as f:
         examples = [json.loads(line) for line in f]
     if limit:
         examples = examples[:limit]
         print(f"  Limited to {limit} examples")
-    print(f"  Loaded {len(examples)} val examples from {path}")
+    print(f"  Loaded {len(examples)} examples from {path}")
     return examples
 
 
@@ -84,48 +73,22 @@ def load_val_data(path: Path, limit: int | None = None) -> list[dict]:
 # API call
 # ─────────────────────────────────────────────────────────────────────────────
 
-async def call_qwen3(
-    example: dict,
-    client: AsyncOpenAI,
-    model: str,
-) -> str:
-    """Call Qwen3-8B via OpenRouter (OpenAI-compatible)."""
-    context  = example.get("context", "")
-    question = example.get("question", "")
-
-    user_content = (
-        f"Financial Context:\n{context[:3000]}\n\nQuestion: {question}"
-        if context else
-        f"Question: {question}"
+async def call_qwen3(example: dict, client: AsyncOpenAI, model: str) -> tuple[str, bool]:
+    """Returns (completion, hit_token_limit). Raises if the API call fails."""
+    resp = await client.chat.completions.create(
+        model=model,
+        messages=build_messages(example),
+        temperature=0,
+        max_tokens=4096,
+        extra_body={"reasoning": {"enabled": True}},
     )
-    # Append strict format reminder — the pre-SFT model needs explicit instruction
-    # to output a bare number in <answer> (the SFT model learns this from training data).
-    user_content += (
-        "\n\nIMPORTANT: After </think>, write ONLY the numeric result "
-        "(digits only, no words, no units, no % sign) inside <answer>...</answer>. "
-        "Example: <answer>42.5</answer>"
-    )
-
-    try:
-        resp = await client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system",    "content": SYSTEM_PROMPT},
-                {"role": "user",      "content": user_content},
-                # Prefill the assistant turn with <think> to activate Qwen3's
-                # native chain-of-thought mode — equivalent to enable_thinking=True
-                # in the local HuggingFace tokenizer.
-                {"role": "assistant", "content": "<think>\n"},
-            ],
-            temperature=0.1,
-            max_tokens=2000,
-        )
-        # The API continues from our prefill, so we prepend <think> back
-        body = resp.choices[0].message.content or ""
-        return "<think>\n" + body
-    except Exception as e:  # pylint: disable=broad-except
-        print(f"\n  API error: {e}")
-        return ""
+    choice    = resp.choices[0]
+    content   = choice.message.content or ""
+    # OpenRouter returns the thinking in its own field, so put it back in the tags.
+    reasoning = getattr(choice.message, "reasoning", None)
+    if reasoning and "<think>" not in content:
+        content = f"<think>\n{reasoning}\n</think>\n{content}"
+    return content, choice.finish_reason == "length"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -140,30 +103,36 @@ async def run_eval(
 ) -> list[dict]:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Load already-completed questions to support resume
-    done_questions: set[str] = set()
+    # Load already-completed examples to support resume
+    done_ids: set[str] = set()
     cached_results: list[dict] = []
     if SAMPLES_PATH.exists():
         with open(SAMPLES_PATH, encoding="utf-8") as f:
             for line in f:
                 r = json.loads(line)
-                done_questions.add(r["question"])
+                done_ids.add(r["id"])
                 cached_results.append(r)
-        if done_questions:
-            print(f"  Resuming — {len(done_questions)} already evaluated, "
-                  f"{len(examples) - len(done_questions)} remaining")
+        if done_ids:
+            print(f"  Resuming — {len(done_ids)} already evaluated, "
+                  f"{len(examples) - len(done_ids)} remaining")
 
-    to_run = [ex for ex in examples if ex["question"] not in done_questions]
+    to_run = [ex for ex in examples if ex["id"] not in done_ids]
     print(f"  Calling {model} for {len(to_run)} examples "
           f"(concurrency={max_concurrent})...")
 
     semaphore = asyncio.Semaphore(max_concurrent)
 
-    async def eval_one(ex: dict) -> dict:
+    async def eval_one(ex: dict) -> dict | None:
         async with semaphore:
-            completion = await call_qwen3(ex, client, model)
-            scored     = score_completion(completion, ex["answer"])
-            result     = {**ex, "completion": completion, **scored}
+            try:
+                completion, cut_off = await call_qwen3(ex, client, model)
+            except Exception as e:  # pylint: disable=broad-except
+                # Not saved, so the next run tries it again. A failed call is not
+                # a wrong answer.
+                print(f"\n  API error on {ex['id']}: {e}")
+                return None
+            scored = score_completion(completion, ex["answer"])
+            result = {**ex, "completion": completion, "hit_token_limit": cut_off, **scored}
             # Append immediately so partial results survive interruption
             with open(SAMPLES_PATH, "a", encoding="utf-8") as f:
                 f.write(json.dumps({k: v for k, v in result.items()
@@ -174,27 +143,20 @@ async def run_eval(
     new_results: list[dict] = []
     for coro in async_tqdm(asyncio.as_completed(tasks), total=len(tasks),
                            desc="Evaluating"):
-        new_results.append(await coro)
+        result = await coro
+        if result is not None:
+            new_results.append(result)
 
-    return cached_results + new_results
+    failed = len(to_run) - len(new_results)
+    if failed:
+        print(f"  ⚠️  {failed} calls failed and are not in the score. Run this again to retry them.")
+    wanted = {ex["id"] for ex in examples}
+    return [r for r in cached_results if r["id"] in wanted] + new_results
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Metrics & reporting
 # ─────────────────────────────────────────────────────────────────────────────
-
-def compute_metrics(results: list[dict]) -> dict:
-    n = len(results)
-    if n == 0:
-        return {}
-    return {
-        "n":                 n,
-        "accuracy":          sum(1 for r in results if r["correct"]) / n,
-        "format_think_pct":  sum(1 for r in results if r["has_think"]) / n,
-        "format_answer_pct": sum(1 for r in results if r["has_answer"]) / n,
-        "mean_score":        sum(r["score"] for r in results) / n,
-    }
-
 
 def print_report(metrics: dict, model: str, results: list[dict]) -> None:
     width = 60
@@ -202,7 +164,9 @@ def print_report(metrics: dict, model: str, results: list[dict]) -> None:
     print(f"  QWEN3-8B BASELINE  — {model}")
     print(f"{'='*width}")
     print(f"  Examples evaluated : {metrics['n']}")
-    print(f"  Accuracy           : {metrics['accuracy']:.1%}  ← beat this after SFT")
+    print(f"  Accuracy           : {metrics['accuracy']:.1%}")
+    print(f"  Ignoring sign      : {metrics['accuracy_ignoring_sign']:.1%}")
+    print(f"  Outcomes           : {metrics['outcomes']}")
     print(f"  Mean score         : {metrics['mean_score']:.3f}")
     print(f"  Has <think> tag    : {metrics['format_think_pct']:.1%}")
     print(f"  Has <answer> tag   : {metrics['format_answer_pct']:.1%}")
@@ -231,7 +195,7 @@ async def main(model: str, limit: int | None, max_concurrent: int) -> dict:
 
     client = AsyncOpenAI(base_url=OPENROUTER_BASE, api_key=api_key)
 
-    examples = load_val_data(VAL_DATA_PATH, limit=limit)
+    examples = load_eval_data(DATA_PATH, limit=limit)
 
     results = await run_eval(examples, client, model, max_concurrent)
 
@@ -241,20 +205,19 @@ async def main(model: str, limit: int | None, max_concurrent: int) -> dict:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     with open(SCORES_PATH, "w", encoding="utf-8") as f:
         json.dump(
-            {"model": model, "eval_data": str(VAL_DATA_PATH),
+            {"model": model, "eval_data": str(DATA_PATH),
              "tag": "baseline", "metrics": metrics},
             f, indent=2,
         )
 
     print(f"\n✅ Scores  → {SCORES_PATH}")
     print(f"   Samples → {SAMPLES_PATH}")
-    print("\n   Upload results/baseline_qwen3/ to Colab to compare with SFT.")
     return metrics
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Evaluate Qwen3-8B on FinCoT val set via OpenRouter (no GPU needed)."
+        description="Evaluate Qwen3-8B on FinCoT test set via OpenRouter (no GPU needed)."
     )
     parser.add_argument(
         "--model", default=DEFAULT_MODEL,

@@ -1,84 +1,57 @@
 """
-Week 1 — Data Pipeline
-Loads FinCoT (which already has CoT reasoning traces) → filters → formats → splits.
-
-NO API CALLS NEEDED. FinCoT includes Reasoning_process for every example.
-Runs in ~2-5 minutes locally.
+Data Pipeline (v2)
+Loads FinCoT (which already has CoT reasoning traces) → checks labels → filters → splits.
 
 Usage:
+    # From Hugging Face. FinCoT is gated: accept its terms and set HF_TOKEN first.
     python scripts/01_data_pipeline.py
 
-Outputs (in data/processed/):
-    sft_train_v1.jsonl   — training set (~1,800+ examples)
-    sft_val_v1.jsonl     — validation set (~200+ examples)
-    rl_raw.jsonl         — raw RL split for GRPO (week 3-4)
+    # Without Hugging Face, from the v1 files already in data/processed/.
+    # v1 did not keep FinCoT's Final_response, so a wrong label can only be
+    # dropped here, not repaired.
+    python scripts/01_data_pipeline.py --from-v1
 
-Data flow:
-    FinCoT SFT (7,686)
-      → difficulty filter        → ~5,500  (drop trivial lookup questions)
-      → answer extraction        → ~5,000  (drop non-numeric answers)
-      → quality filter           → ~3,000  (drop low-quality traces)
-      → 90/10 split              → train ~2,700 / val ~300
+Outputs (in data/processed/):
+    sft_train_v2.jsonl   — training set
+    sft_val_v2.jsonl     — for decisions during development
+    sft_test_v2.jsonl    — frozen test set: use it only for the scores you report
+    rl_raw_v2.jsonl      — questions for GRPO
+    data_report_v2.json  — how many examples each step dropped
+
+What changed from v1:
+    1. Labels must agree with the conclusion of the reasoning (see labels.py).
+    2. The split is by source document, so no filing is in both train and test.
+    3. Examples too long for training are dropped here, not silently cut later.
 """
 
+import argparse
 import hashlib
 import json
 import random
 import re
 import sys
+import zlib
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Optional
 
-import wandb
-from datasets import load_dataset
-from dotenv import load_dotenv
-from tqdm import tqdm
-
 sys.path.insert(0, str(Path(__file__).parent))
-from utils import extract_number, answers_match
+from labels import label_is_supported, pick_answer
 
-load_dotenv()
-
-WANDB_PROJECT = "financial-reasoning-ft"
 PROCESSED_DIR = Path("data/processed")
+
+# Question + context + reasoning, in characters. About 6% of FinCoT holds a whole
+# annual report (250,000+ characters), which cannot fit in max_seq_length=4096.
+# 02_sft_qwen3.py checks the exact token count again.
+MAX_CHARS = 12_000
+
+VAL_FRACTION  = 0.05
+TEST_FRACTION = 0.10
 
 
 # ─────────────────────────────────────────────────────────────────
 # STEP 1: Load and parse FinCoT
 # ─────────────────────────────────────────────────────────────────
-
-def extract_final_answer(final_response: str) -> Optional[str]:
-    """
-    Extract the key numeric answer from FinCoT's narrative Final_response.
-
-    Examples handled:
-      "The free cash flow increased by approximately 7.44% from 2014 to 2015." → "7.44"
-      "Approximately 80.64% of the total contractual obligations..."           → "80.64"
-      "The total assets for the year 2019 are $5,765.2 million."               → "5765.2"
-      "Approximately 8,816 towers were leased or subleased in 2004."           → "8816"
-    """
-    # Match numbers: optional $, integer with commas, optional decimal, optional %
-    raw = re.findall(r'\$?\s*(-?\d{1,3}(?:,\d{3})*(?:\.\d+)?)\s*%?', final_response)
-
-    candidates = []
-    for m in raw:
-        clean = m.replace(",", "")
-        try:
-            val = float(clean)
-            # Skip years (1900–2100) and plain zero
-            if 1900 <= val <= 2100 or val == 0:
-                continue
-            candidates.append(clean)
-        except ValueError:
-            continue
-
-    if not candidates:
-        return None
-
-    # Prefer decimal numbers (computed results) over integers
-    decimals = [c for c in candidates if "." in c]
-    return decimals[0] if decimals else candidates[0]
-
 
 def parse_question_field(raw: str) -> tuple[str, str]:
     """
@@ -111,6 +84,10 @@ def load_fincot() -> tuple[list[dict], list[dict]]:
 
     Returns: (sft_examples, rl_examples)
     """
+    from datasets import load_dataset
+    from dotenv import load_dotenv
+
+    load_dotenv()
     print("\n[Step 1] Loading TheFinAI/FinCoT...")
     sft_ds = load_dataset("TheFinAI/FinCoT", split="SFT")
     rl_ds  = load_dataset("TheFinAI/FinCoT", split="RL")
@@ -125,8 +102,8 @@ def load_fincot() -> tuple[list[dict], list[dict]]:
         if not question or not reasoning:
             return None
 
-        # Extract the numeric answer from the narrative Final_response
-        answer_str = extract_final_answer(final_response)
+        # The number in Final_response that the reasoning also concludes
+        answer_str = pick_answer(final_response, question, reasoning)
         if answer_str is None:
             return None
 
@@ -142,13 +119,13 @@ def load_fincot() -> tuple[list[dict], list[dict]]:
         }
 
     sft_examples = []
-    for ex in tqdm(sft_ds, desc="  Parsing SFT"):
+    for ex in sft_ds:
         parsed = parse_example(ex, "fincot_sft")
         if parsed:
             sft_examples.append(parsed)
 
     rl_examples = []
-    for ex in tqdm(rl_ds, desc="  Parsing RL"):
+    for ex in rl_ds:
         parsed = parse_example(ex, "fincot_rl")
         if parsed:
             rl_examples.append(parsed)
@@ -156,6 +133,46 @@ def load_fincot() -> tuple[list[dict], list[dict]]:
     print(f"  Parsed SFT: {len(sft_examples)} / {len(sft_ds)}")
     print(f"  Parsed RL:  {len(rl_examples)} / {len(rl_ds)}")
     return sft_examples, rl_examples
+
+
+def reasoning_of(example: dict) -> str:
+    m = re.search(r"<think>(.*?)</think>", example["reasoning_trace"], re.DOTALL)
+    return m.group(1).strip() if m else ""
+
+
+def load_v1() -> tuple[list[dict], list[dict]]:
+    """Reuse the v1 files, and keep only the labels that pass the v2 check."""
+    print("\n[Step 1] Loading the v1 files...")
+
+    def read(name: str) -> list[dict]:
+        with open(PROCESSED_DIR / f"{name}.jsonl", encoding="utf-8") as f:
+            return [json.loads(line) for line in f]
+
+    def keep(examples: list[dict], name: str) -> list[dict]:
+        good = [ex for ex in examples
+                if label_is_supported(ex["answer"], ex["question"], reasoning_of(ex))]
+        print(f"  {name}: {len(good)} / {len(examples)} labels agree with their reasoning")
+        return good
+
+    return (keep(read("sft_train_v1") + read("sft_val_v1"), "SFT"),
+            keep(read("rl_raw"), "RL"))
+
+
+def clean(examples: list[dict]) -> list[dict]:
+    """Drop repeated questions and examples too long for training."""
+    seen, out = set(), []
+    for ex in examples:
+        key = (_norm(ex["context"]), _norm(ex["question"]))
+        size = len(ex["context"]) + len(ex["question"]) + len(ex["reasoning_trace"])
+        if key not in seen and size <= MAX_CHARS:
+            seen.add(key)
+            out.append(ex)
+    print(f"  Drop repeats and too-long examples: {len(examples)} → {len(out)}")
+    return out
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.lower().split())
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -202,11 +219,10 @@ def apply_difficulty_filter(examples: list[dict]) -> list[dict]:
 def passes_quality_filter(example: dict) -> tuple[bool, dict]:
     """
     Returns (passes, scores) for each example.
-    Checks 6 criteria; requires 5/6 to pass.
+    Checks 5 criteria; requires 4/5 to pass. The label itself is checked in step 1.
     """
     trace   = example.get("reasoning_trace", "")
     context = example.get("context", "")
-    answer  = str(example.get("answer", ""))
 
     think_match = re.search(r"<think>(.*?)</think>", trace, re.DOTALL)
     if not think_match:
@@ -232,18 +248,9 @@ def passes_quality_filter(example: dict) -> tuple[bool, dict]:
 
         # Must be substantive (not a one-liner)
         "sufficient_length":    len(reasoning.split()) >= 40,
-
-        # Final answer must match ground truth
-        "answer_correct":       answers_match(
-            extract_number(
-                re.search(r"<answer>(.*?)</answer>", trace, re.DOTALL).group(1)
-                if re.search(r"<answer>(.*?)</answer>", trace, re.DOTALL) else ""
-            ),
-            answer,
-        ),
     }
 
-    passed = sum(scores.values()) >= 5
+    passed = sum(scores.values()) >= 4
     return passed, scores
 
 
@@ -253,7 +260,7 @@ def apply_quality_filter(examples: list[dict]) -> list[dict]:
     passed  = []
     reasons = {}
 
-    for ex in tqdm(examples, desc="  Filtering"):
+    for ex in examples:
         ok, scores = passes_quality_filter(ex)
         if ok:
             passed.append(ex)
@@ -272,85 +279,121 @@ def apply_quality_filter(examples: list[dict]) -> list[dict]:
 
 
 # ─────────────────────────────────────────────────────────────────
-# STEP 4: Save
+# STEP 4: Split by document, then save
 # ─────────────────────────────────────────────────────────────────
 
-def hash_file(path: str) -> str:
-    h = hashlib.md5()
-    with open(path, "rb") as f:
-        h.update(f.read())
-    return h.hexdigest()
+def group_by_document(examples: list[dict]) -> list[int]:
+    """
+    Give each example a document number.
+
+    FinCoT asks several questions about one filing, and reuses a filing with small
+    text changes. Two contexts are the same document if they share 30% or more of
+    their 10-word sequences. Sequences found in more than 10 contexts are ignored,
+    because they are standard legal wording.
+    """
+    contexts: dict[str, int] = {}
+    context_of = []
+    for ex in examples:
+        key = _norm(ex["context"]) or _norm(ex["question"])
+        context_of.append(contexts.setdefault(key, len(contexts)))
+
+    sequences = []
+    where = defaultdict(list)
+    for i, text in enumerate(contexts):
+        words = re.findall(r"[a-z0-9.]+", text)
+        seqs = {zlib.crc32(" ".join(words[j:j + 10]).encode())
+                for j in range(max(1, len(words) - 9))}
+        sequences.append(len(seqs))
+        for x in seqs:
+            where[x].append(i)
+
+    shared = Counter()
+    for ids in where.values():
+        if 1 < len(ids) <= 10:
+            for a in range(len(ids)):
+                for b in range(a + 1, len(ids)):
+                    shared[ids[a], ids[b]] += 1
+
+    parent = list(range(len(contexts)))
+
+    def root(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for (a, b), n in shared.items():
+        if n / min(sequences[a], sequences[b]) >= 0.3:
+            parent[root(a)] = root(b)
+    return [root(c) for c in context_of]
 
 
-def save_and_split(sft_examples: list[dict], rl_examples: list[dict]) -> None:
-    print("\n[Step 4] Splitting and saving...")
+def split_by_document(sft: list[dict], rl: list[dict]) -> dict[str, list[dict]]:
+    """Put each document in one split. RL questions on val/test documents are dropped."""
+    docs = group_by_document(sft + rl)
+    sft_docs, rl_docs = docs[:len(sft)], docs[len(sft):]
+
+    order = sorted(set(sft_docs))
+    random.Random(42).shuffle(order)
+    size = Counter(sft_docs)
+    split_of, filled = {}, 0
+    for doc in order:
+        if filled < TEST_FRACTION * len(sft):
+            split_of[doc] = "test"
+        elif filled < (TEST_FRACTION + VAL_FRACTION) * len(sft):
+            split_of[doc] = "val"
+        else:
+            split_of[doc] = "train"
+        filled += size[doc]
+
+    out = {"train": [], "val": [], "test": [], "rl": []}
+    for ex, doc in zip(sft, sft_docs):
+        out[split_of[doc]].append({**ex, "doc": doc})
+    for ex, doc in zip(rl, rl_docs):
+        if split_of.get(doc) not in ("val", "test"):
+            out["rl"].append({**ex, "doc": doc})
+    return out
+
+
+def save(splits: dict[str, list[dict]], report: dict) -> None:
+    names = {"train": "sft_train_v2", "val": "sft_val_v2", "test": "sft_test_v2", "rl": "rl_raw_v2"}
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-
-    random.seed(42)
-    random.shuffle(sft_examples)
-
-    split_idx = int(len(sft_examples) * 0.90)
-    sft_train = sft_examples[:split_idx]
-    sft_val   = sft_examples[split_idx:]
-
-    files = [
-        ("sft_train_v1", sft_train),
-        ("sft_val_v1",   sft_val),
-        ("rl_raw",       rl_examples),
-    ]
-
-    for name, data in files:
+    report["files"] = {}
+    for split, name in names.items():
         path = PROCESSED_DIR / f"{name}.jsonl"
-        with open(path, "w") as f:
-            for ex in data:
-                f.write(json.dumps(ex) + "\n")
-        h = hash_file(str(path))
-        print(f"  {name}: {len(data)} examples  |  hash: {h[:8]}...")
-        wandb.config.update({f"data/{name}_hash": h})
-
-    print(f"\n  ✅ Pipeline complete")
-    print(f"     SFT train : {len(sft_train)}")
-    print(f"     SFT val   : {len(sft_val)}")
-    print(f"     RL (GRPO) : {len(rl_examples)}")
-    print(f"\n  Files saved to: {PROCESSED_DIR.resolve()}")
+        rows = [{"id": f"{split}-{i:05d}", **ex} for i, ex in enumerate(splits[split])]
+        with open(path, "w", encoding="utf-8") as f:
+            for row in rows:
+                f.write(json.dumps(row) + "\n")
+        digest = hashlib.md5(path.read_bytes()).hexdigest()
+        report["files"][name] = {"n": len(rows), "md5": digest,
+                                 "documents": len({r["doc"] for r in rows})}
+        print(f"  {name}: {len(rows)} examples  |  hash: {digest[:8]}...")
+    with open(PROCESSED_DIR / "data_report_v2.json", "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+    print(f"\n  ✅ Files saved to: {PROCESSED_DIR.resolve()}")
 
 
 # ─────────────────────────────────────────────────────────────────
 # MAIN
 # ─────────────────────────────────────────────────────────────────
 
-def main():
-    run = wandb.init(
-        project=WANDB_PROJECT,
-        name="data-pipeline-v1",
-        tags=["data"],
-    )
+def main(from_v1: bool = False) -> None:
+    sft, rl = load_v1() if from_v1 else load_fincot()
+    report = {"source": "v1 files" if from_v1 else "TheFinAI/FinCoT",
+              "sft_checked_labels": len(sft), "rl_checked_labels": len(rl)}
 
-    sft_raw, rl_raw = load_fincot()
+    sft = apply_quality_filter(apply_difficulty_filter(clean(sft)))
+    # RL examples: no quality filter needed (GRPO does not train on the reasoning)
+    rl  = apply_difficulty_filter(clean(rl))
+    report.update(sft_after_filters=len(sft), rl_after_filters=len(rl))
 
-    sft_hard    = apply_difficulty_filter(sft_raw)
-    sft_quality = apply_quality_filter(sft_hard)
-
-    # RL examples: no quality filter needed (used for GRPO reward, not SFT format)
-    rl_quality  = apply_difficulty_filter(rl_raw)
-
-    wandb.log({
-        "data/sft_raw":         len(sft_raw),
-        "data/sft_after_diff":  len(sft_hard),
-        "data/sft_after_qual":  len(sft_quality),
-        "data/rl_raw":          len(rl_raw),
-        "data/rl_after_diff":   len(rl_quality),
-    })
-
-    if len(sft_quality) < 1800:
-        print(f"\n⚠️  Only {len(sft_quality)} examples — below 1,800 threshold.")
-        print("   Consider: lowering quality filter from 5/6 → 4/6")
-    else:
-        print(f"\n✅ Gate passed: {len(sft_quality)} high-quality SFT examples")
-
-    save_and_split(sft_quality, rl_quality)
-    wandb.finish()
+    print("\n[Step 4] Splitting by document and saving...")
+    save(split_by_document(sft, rl), report)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--from-v1", action="store_true",
+                        help="Clean the existing v1 files instead of downloading FinCoT")
+    main(parser.parse_args().from_v1)

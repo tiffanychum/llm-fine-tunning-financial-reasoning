@@ -2,16 +2,18 @@
 Qwen3-8B Evaluation — Baseline & Post-SFT/GRPO
 ===============================================
 
-Evaluates any Qwen3-compatible model (base or fine-tuned) on sft_val_v1.jsonl.
-Prompts are built with `apply_chat_template` + the Fino1 system prompt — the
-same format used during SFT training, so baseline and SFT results are directly
-comparable.
+Evaluates any Qwen3-compatible model (base or fine-tuned) on the frozen test set,
+sft_test_v2.jsonl. Use --data data/processed/sft_val_v2.jsonl while you are still
+making decisions, and keep the test set for the scores you report.
+
+Every model gets the same prompt (utils.build_messages), the full context, greedy
+decoding (temperature 0, as in the Fin-o1 paper) and the same token limit.
 
 Supports both full models and LoRA / PEFT checkpoints.
 
 Usage:
 
-    # Full baseline on all 650 val examples (~1–2 h on Colab A100):
+    # Full baseline:
     python scripts/00_eval_qwen3.py --model Qwen/Qwen3-8B
 
     # Quick sanity check (50 examples, ~5 min):
@@ -19,14 +21,14 @@ Usage:
 
     # Evaluate SFT checkpoint and compare against baseline:
     python scripts/00_eval_qwen3.py \\
-        --model checkpoints/sft_qwen3/best \\
-        --output results/sft_qwen3/scores.json \\
+        --model checkpoints/sft_qwen3_v2/final \\
+        --output results/sft_qwen3_v2/scores.json \\
         --tag sft
 
     # Evaluate GRPO checkpoint:
     python scripts/00_eval_qwen3.py \\
-        --model checkpoints/grpo_qwen3/best \\
-        --output results/grpo_qwen3/scores.json \\
+        --model checkpoints/grpo_qwen3_v2/final \\
+        --output results/grpo_qwen3_v2/scores.json \\
         --tag grpo
 
 Outputs:
@@ -36,6 +38,7 @@ Outputs:
 """
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -47,36 +50,25 @@ from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
 sys.path.insert(0, str(Path(__file__).parent))
-from utils import score_completion
+from utils import build_messages, compute_metrics, score_completion
 
 load_dotenv()
 
 WANDB_PROJECT = "financial-reasoning-ft"
-VAL_DATA_PATH = Path("data/processed/sft_val_v1.jsonl")
-
-# Fino1 system prompt — identical to the one in 02_sft_qwen3.py.
-# Using the exact same prompt for both training and eval is critical:
-# any mismatch shifts the distribution and deflates eval accuracy.
-SYSTEM_PROMPT = (
-    "You are a financial analyst expert. "
-    "You first think about the reasoning process as an internal monologue "
-    "and then provide the user with the answer. "
-    "Respond in the following format:\n"
-    "<think>\n...\n</think>\n<answer>\n...\n</answer>"
-)
+DEFAULT_DATA  = Path("data/processed/sft_test_v2.jsonl")
 
 # Default output when --tag baseline and no --output given
-DEFAULT_BASELINE_OUTPUT = Path("results/baseline_qwen3/scores.json")
+DEFAULT_BASELINE_OUTPUT = Path("results/baseline_qwen3_v2/scores.json")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Data
 # ─────────────────────────────────────────────────────────────────────────────
 
-def load_val_data(path: Path, limit: int | None = None) -> list[dict]:
+def load_eval_data(path: Path, limit: int | None = None) -> list[dict]:
     if not path.exists():
         raise FileNotFoundError(
-            f"Val data not found at {path}\n"
+            f"Eval data not found at {path}\n"
             "Run scripts/01_data_pipeline.py first (locally or on Colab)."
         )
     with open(path, encoding="utf-8") as f:
@@ -84,7 +76,7 @@ def load_val_data(path: Path, limit: int | None = None) -> list[dict]:
     if limit:
         examples = examples[:limit]
         print(f"  Limited to {limit} examples")
-    print(f"  Loaded {len(examples)} val examples from {path}")
+    print(f"  Loaded {len(examples)} examples from {path}")
     return examples
 
 
@@ -152,40 +144,13 @@ def load_model_and_tokenizer(model_name: str, load_in_4bit: bool):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def build_prompt(tokenizer, example: dict) -> str:
-    """
-    Build an inference prompt using Qwen3's chat template.
-
-    enable_thinking=True prepends <think>\\n to the assistant turn, activating
-    Qwen3's native chain-of-thought mode.  Falls back gracefully for older
-    tokenizer versions that don't accept the parameter.
-    """
-    context  = example.get("context", "")
-    question = example.get("question", "")
-
-    user_content = (
-        f"Financial Context:\n{context[:3000]}\n\nQuestion: {question}"
-        if context else
-        f"Question: {question}"
+    """The inference prompt. With thinking enabled, Qwen3 writes <think> itself."""
+    return tokenizer.apply_chat_template(
+        build_messages(example),
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=True,
     )
-
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user",   "content": user_content},
-    ]
-
-    try:
-        return tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=True,
-        )
-    except TypeError:
-        return tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-        )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -197,7 +162,7 @@ def run_inference(
     tokenizer,
     examples: list[dict],
     batch_size: int = 2,
-    max_new_tokens: int = 1024,
+    max_new_tokens: int = 2048,
 ) -> list[dict]:
     results = []
 
@@ -205,28 +170,29 @@ def run_inference(
         batch   = examples[i : i + batch_size]
         prompts = [build_prompt(tokenizer, ex) for ex in batch]
 
-        inputs = tokenizer(
-            prompts,
-            return_tensors="pt",
-            padding=True,
-            truncation=True,
-            max_length=4096,
-        ).to(model.device)
+        # No truncation: cutting the prompt removes the question at its end.
+        inputs = tokenizer(prompts, return_tensors="pt", padding=True).to(model.device)
+        prompt_len = inputs["input_ids"].shape[1]
 
         with torch.no_grad():
             outputs = model.generate(
                 **inputs,
                 max_new_tokens=max_new_tokens,
-                temperature=0.1,
-                do_sample=True,
-                pad_token_id=tokenizer.eos_token_id,
+                do_sample=False,
+                temperature=None,
+                top_p=None,
+                top_k=None,
+                pad_token_id=tokenizer.pad_token_id,
             )
 
-        for j, (ex, output) in enumerate(zip(batch, outputs)):
-            prompt_len = inputs["input_ids"][j].shape[0]
-            completion = tokenizer.decode(output[prompt_len:], skip_special_tokens=True)
-            scored     = score_completion(completion, ex["answer"])
-            results.append({**ex, "completion": completion, **scored})
+        for ex, output in zip(batch, outputs):
+            new_tokens = output[prompt_len:]
+            completion = tokenizer.decode(new_tokens, skip_special_tokens=True)
+            # A finished answer ends with <|im_end|> or padding.
+            finished   = new_tokens[-1].item() in tokenizer.all_special_ids
+            results.append({**ex, "completion": completion,
+                            "hit_token_limit": not finished,
+                            **score_completion(completion, ex["answer"])})
 
     return results
 
@@ -234,19 +200,6 @@ def run_inference(
 # ─────────────────────────────────────────────────────────────────────────────
 # Metrics & reporting
 # ─────────────────────────────────────────────────────────────────────────────
-
-def compute_metrics(results: list[dict]) -> dict:
-    n = len(results)
-    if n == 0:
-        return {}
-    return {
-        "n":                 n,
-        "accuracy":          sum(1 for r in results if r["correct"]) / n,
-        "format_think_pct":  sum(1 for r in results if r["has_think"]) / n,
-        "format_answer_pct": sum(1 for r in results if r["has_answer"]) / n,
-        "mean_score":        sum(r["score"] for r in results) / n,
-    }
-
 
 def print_report(
     metrics: dict,
@@ -263,6 +216,13 @@ def print_report(
     if baseline_acc is not None:
         delta = (metrics["accuracy"] - baseline_acc) * 100
         print(f"  vs Qwen3-8B base   : {delta:+.1f} pp  (baseline {baseline_acc:.1%})")
+    low, high = metrics["accuracy_ci95"]
+    print(f"  95% interval       : {low:.1%} to {high:.1%}")
+    print(f"  Ignoring sign      : {metrics['accuracy_ignoring_sign']:.1%}")
+    print(f"  Outcomes           : {metrics['outcomes']}")
+    print(f"  Hit token limit    : {metrics['hit_token_limit_pct']:.1%}")
+    if metrics["hit_token_limit_pct"] > 0.05:
+        print("  ⚠️  Many answers were cut off. Raise --max_new_tokens and rerun every model.")
     print(f"  Mean score         : {metrics['mean_score']:.3f}")
     print(f"  Has <think> tag    : {metrics['format_think_pct']:.1%}")
     print(f"  Has <answer> tag   : {metrics['format_answer_pct']:.1%}")
@@ -290,6 +250,7 @@ def main(
     max_new_tokens: int,
     tag: str,
     load_in_4bit: bool,
+    data_path: Path = DEFAULT_DATA,
 ) -> dict:
     output_path  = Path(output) if output else DEFAULT_BASELINE_OUTPUT
     samples_path = output_path.parent / "samples.jsonl"
@@ -302,13 +263,13 @@ def main(
         config={
             "model":      model_name,
             "limit":      limit,
-            "eval_data":  str(VAL_DATA_PATH),
+            "eval_data":  str(data_path),
             "tag":        tag,
             "load_in_4bit": load_in_4bit,
         },
     )
 
-    examples = load_val_data(VAL_DATA_PATH, limit=limit)
+    examples = load_eval_data(data_path, limit=limit)
 
     print(f"\n[Model] Loading {model_name}  (4-bit={load_in_4bit})...")
     model, tokenizer = load_model_and_tokenizer(model_name, load_in_4bit)
@@ -317,13 +278,24 @@ def main(
     results = run_inference(model, tokenizer, examples, batch_size=batch_size, max_new_tokens=max_new_tokens)
 
     metrics = compute_metrics(results)
+    settings = {
+        "data_md5":       hashlib.md5(data_path.read_bytes()).hexdigest(),
+        "n":              metrics["n"],
+        "max_new_tokens": max_new_tokens,
+        "load_in_4bit":   load_in_4bit,
+        "backend":        "transformers",
+    }
 
-    # Load Qwen3-8B baseline for delta reporting when evaluating SFT / GRPO
+    # Compare with the baseline only if it was run in exactly the same way
     baseline_acc = None
     if tag != "baseline" and DEFAULT_BASELINE_OUTPUT.exists():
         try:
             with open(DEFAULT_BASELINE_OUTPUT, encoding="utf-8") as f:
-                baseline_acc = json.load(f)["metrics"]["accuracy"]
+                baseline = json.load(f)
+            if baseline.get("settings") == settings:
+                baseline_acc = baseline["metrics"]["accuracy"]
+            else:
+                print("  ⚠️  The saved baseline used other data or settings, so no comparison is shown.")
         except (OSError, KeyError, json.JSONDecodeError):
             pass
 
@@ -331,7 +303,8 @@ def main(
 
     with open(output_path, "w", encoding="utf-8") as f:
         json.dump(
-            {"model": model_name, "eval_data": str(VAL_DATA_PATH), "tag": tag, "metrics": metrics},
+            {"model": model_name, "eval_data": str(data_path), "tag": tag,
+             "settings": settings, "metrics": metrics},
             f,
             indent=2,
         )
@@ -350,7 +323,7 @@ def main(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Evaluate a Qwen3-compatible model on the FinCoT val set."
+        description="Evaluate a Qwen3-compatible model on the FinCoT test set."
     )
     parser.add_argument(
         "--model", default="Qwen/Qwen3-8B",
@@ -358,19 +331,23 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--output", default=None,
-        help="Output JSON path  (default: results/baseline_qwen3/scores.json)",
+        help="Output JSON path  (default: results/baseline_qwen3_v2/scores.json)",
     )
     parser.add_argument(
         "--limit", type=int, default=None,
-        help="Limit number of val examples for a quick check",
+        help="Limit number of examples for a quick check",
+    )
+    parser.add_argument(
+        "--data", type=Path, default=DEFAULT_DATA,
+        help=f"Eval set  (default: {DEFAULT_DATA})",
     )
     parser.add_argument(
         "--batch_size", type=int, default=2,
         help="Inference batch size  (default: 2; reduce to 1 if OOM)",
     )
     parser.add_argument(
-        "--max_new_tokens", type=int, default=1024,
-        help="Max tokens to generate per example  (default: 1024)",
+        "--max_new_tokens", type=int, default=2048,
+        help="Max tokens to generate per example  (default: 2048; Qwen3 thinks at length)",
     )
     parser.add_argument(
         "--tag", default="baseline",
@@ -391,4 +368,5 @@ if __name__ == "__main__":
         max_new_tokens= args.max_new_tokens,
         tag           = args.tag,
         load_in_4bit  = not args.no_4bit,
+        data_path     = args.data,
     )
