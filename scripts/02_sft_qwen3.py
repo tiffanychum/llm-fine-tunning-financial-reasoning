@@ -1,55 +1,32 @@
 """
-SFT Training — Qwen3-8B  (Fino1 approach)
-==========================================
+SFT Training — Qwen3-8B on FinCoT, after Fin-o1 (arXiv:2502.08127)
+==================================================================
 
-Based on: "Fino1: On the Transferability of Reasoning-Enhanced LLMs to Finance"
-          arXiv:2502.08127  |  TheFinAI/Fin-o1-8B
+Like the paper: Qwen3-8B, FinCoT reasoning traces, 3 epochs, SFT before GRPO.
+Unlike the paper: 4-bit QLoRA on one GPU, learning rate 2e-5 (the paper reports 5e-6),
+a 4096-token limit, and a numeric <answer> tag instead of a written answer.
+See the README for the full comparison.
 
-KEY DIFFERENCES vs scripts/02_sft_train.py (Qwen2.5-7B):
-
-  1. DATA FORMAT — conversational (messages dict) instead of raw text
-     Old: manually builds "<|im_start|>system\n..." strings, sets eos_token
-          workarounds to avoid TRL's <EOS_TOKEN> validation error
-     New: returns {"messages": [...]} — TRL applies Qwen3's chat template
-          automatically, no manual token management needed
-
-  2. SYSTEM PROMPT — matches Fino1 paper's inference prompt exactly
-     Tells the model to use <think>...</think><answer>...</answer> format
-
-  3. LOSS ON ASSISTANT ONLY — `completion_only_loss=True` in SFTConfig
-     Old: loss computed over entire packed sequence (question + answer)
-     New: loss computed only on assistant responses (the CoT + answer)
-          This is cleaner training: the model doesn't waste capacity
-          memorising the financial context / question phrasing
-
-  4. NO PACKING — `packing=False`
-     Old: packing=True caused truncation at max_seq_length=2048 which
-          cut off <answer> tags and degraded format rates after training
-     New: each example is its own sequence, no cross-example contamination
-
-  5. LEARNING RATE — 2e-5 (Fino1 model card value)
-     Old: 5e-6 — too low; loss still declining at end of 3 epochs
-     New: 2e-5 — 4× higher, appropriate for LoRA on an instruct model
-
-  6. DATA — same FinCoT files, no reprocessing needed
-     Fino1 uses difficulty-aware filtering; our pipeline already applies
-     difficulty + quality filters which align with this philosophy
+How the loss works: the chat template is applied to the whole conversation, then
+train_on_responses_only() masks the system and user parts. Only the reasoning and the
+answer are trained on. Without it, most of the loss is on copying financial tables.
 
 Usage:
-    python scripts/02_sft_qwen3.py --config config/sft_qwen3_v1.yaml
-    python scripts/02_sft_qwen3.py --config config/sft_qwen3_v1.yaml --resume
+    python scripts/02_sft_qwen3.py --config config/sft_qwen3_v2.yaml
+    python scripts/02_sft_qwen3.py --config config/sft_qwen3_v2.yaml --resume
 
 Outputs:
-    checkpoints/sft_qwen3/best/   — best checkpoint (lowest eval_loss)
-    results/sft_qwen3/            — per-checkpoint eval scores
+    checkpoints/sft_qwen3_v2/final/   — the adapter after the last step
 """
 
 import unsloth  # must be first — patches trl/transformers/peft at import time
 
 import argparse
 import json
+import math
 import re
 import shutil
+import sys
 from pathlib import Path
 
 import torch
@@ -60,24 +37,16 @@ from dotenv import load_dotenv
 from transformers import TrainerCallback
 from trl import SFTConfig, SFTTrainer
 from unsloth import FastLanguageModel
+from unsloth.chat_templates import train_on_responses_only
+
+sys.path.insert(0, str(Path(__file__).parent))
+from utils import build_messages, latest_checkpoint
 
 load_dotenv()
 
 # Google Drive backup path (Colab only — ignored locally if Drive not mounted)
-DRIVE_BACKUP_DIR = "/content/drive/MyDrive/Colab Notebook/checkpoints/sft_qwen3"
-
-# ─────────────────────────────────────────────────────────────────
-# Fino1 system prompt — taken directly from the paper's inference example
-# Tells Qwen3 to use both its native <think> blocks AND our <answer> tag
-# ─────────────────────────────────────────────────────────────────
-SYSTEM_PROMPT = (
-    "You are a financial analyst expert. "
-    "You first think about the reasoning process as an internal monologue "
-    "and then provide the user with the answer. "
-    "Respond in the following format:\n"
-    "<think>\n...\n</think>\n<answer>\n...\n</answer>"
-)
-
+# Same folder as the notebook ("Colab Notebooks", with an s).
+DRIVE_CHECKPOINTS = Path("/content/drive/MyDrive/Colab Notebooks/checkpoints")
 
 # ─────────────────────────────────────────────────────────────────
 # Drive backup callback (same as Project 1 — keeps checkpoints safe)
@@ -86,9 +55,12 @@ SYSTEM_PROMPT = (
 class DriveBackupCallback(TrainerCallback):
     """Copy each checkpoint to Google Drive immediately after it's saved."""
 
+    def __init__(self, drive_dir: Path):
+        self.drive_dir = drive_dir
+
     def on_save(self, args, state, control, **kwargs):
         src = Path(args.output_dir) / f"checkpoint-{state.global_step}"
-        dst = Path(DRIVE_BACKUP_DIR) / f"checkpoint-{state.global_step}"
+        dst = self.drive_dir / f"checkpoint-{state.global_step}"
         if src.exists() and Path("/content/drive").exists():
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(src, dst, dirs_exist_ok=True)
@@ -97,16 +69,7 @@ class DriveBackupCallback(TrainerCallback):
 
 
 # ─────────────────────────────────────────────────────────────────
-# Data formatting — Fino1 conversational format
-#
-# OLD approach (02_sft_train.py):
-#   Returns {"text": "<|im_start|>system\n...<|im_end|>\n<|im_start|>user\n..."}
-#   Manually constructs chat template tokens. Required eos_token workarounds.
-#
-# NEW approach (this file):
-#   Returns {"messages": [{"role": ..., "content": ...}, ...]}
-#   TRL detects the messages column and applies Qwen3's chat template
-#   automatically. No manual token management needed.
+# Data formatting
 # ─────────────────────────────────────────────────────────────────
 
 def format_example(example: dict) -> dict | None:
@@ -121,9 +84,7 @@ def format_example(example: dict) -> dict | None:
 
     This matches Qwen3's native thinking output format AND our eval metric.
     """
-    context  = example.get("context", "")
-    question = example.get("question", "")
-    trace    = example.get("reasoning_trace", "")
+    trace = example.get("reasoning_trace", "")
 
     think_match  = re.search(r"<think>(.*?)</think>",   trace, re.DOTALL)
     answer_match = re.search(r"<answer>(.*?)</answer>", trace, re.DOTALL)
@@ -134,32 +95,40 @@ def format_example(example: dict) -> dict | None:
     thinking = think_match.group(1).strip()
     answer   = answer_match.group(1).strip()
 
-    user_content = (
-        f"Financial Context:\n{context}\n\nQuestion: {question}"
-        if context else
-        f"Question: {question}"
-    )
-
     # Reconstruct in Qwen3-native thinking format
     assistant_content = f"<think>\n{thinking}\n</think>\n<answer>{answer}</answer>"
 
     return {
-        "messages": [
-            {"role": "system",    "content": SYSTEM_PROMPT},
-            {"role": "user",      "content": user_content},
-            {"role": "assistant", "content": assistant_content},
-        ]
+        "messages": build_messages(example)
+                    + [{"role": "assistant", "content": assistant_content}]
     }
 
 
-def load_and_format(path: str) -> Dataset:
+def load_and_format(path: str, tokenizer, max_tokens: int) -> Dataset:
     with open(path) as f:
         raw = [json.loads(l) for l in f]
     formatted = [format_example(ex) for ex in raw]
     formatted = [ex for ex in formatted if ex is not None]
     print(f"  Formatted: {len(formatted)} / {len(raw)} examples "
           f"({len(formatted)/len(raw):.0%} passed format check)")
-    return Dataset.from_list(formatted)
+
+    # An example over the limit would lose its end, which is the answer. Drop it.
+    texts = [tokenizer.apply_chat_template(ex["messages"], tokenize=False) for ex in formatted]
+    rows  = [{"text": t} for t in texts
+             if len(tokenizer(t, add_special_tokens=False)["input_ids"]) <= max_tokens]
+    print(f"  Fit in {max_tokens} tokens: {len(rows)} / {len(texts)}")
+    return Dataset.from_list(rows)
+
+
+def check_loss_mask(trainer, tokenizer) -> None:
+    """Stop before a long run if the loss covers the prompt, or misses the answer."""
+    row     = trainer.train_dataset[0]
+    trained = [tok for tok, label in zip(row["input_ids"], row["labels"]) if label != -100]
+    text    = tokenizer.decode(trained)
+    if "Financial Context:" in text or "</answer>" not in text:
+        raise RuntimeError(f"Loss mask is wrong. Trained text starts with: {text[:200]!r}")
+    print(f"  Loss mask OK: training on {len(trained)} of {len(row['input_ids'])} tokens "
+          "in the first example")
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -205,56 +174,36 @@ def main(config_path: str, resume: bool = False):
 
     # ── Data ────────────────────────────────────────────────────
     print("\n[Data] Loading and formatting datasets...")
-    train_ds = load_and_format(cfg["data"]["train_path"])
-    val_ds   = load_and_format(cfg["data"]["val_path"])
-    print(f"  Train: {len(train_ds)}  |  Val: {len(val_ds)}")
+    train_ds = load_and_format(
+        cfg["data"]["train_path"], tokenizer, cfg["model"]["max_seq_length"])
 
     # ── Trainer ─────────────────────────────────────────────────
     t = cfg["training"]
     checkpoint_dir = cfg["output"]["checkpoint_dir"]
 
-    def formatting_func(batch):
-        """Apply Qwen3 chat template to examples.
-        Unsloth calls this two ways:
-          - Test call: single example dict  {"messages": [{"role":..}, ...]}
-          - Train call: batch dict          {"messages": [[{..}, ..], [{..}, ..]]}
-        Detect which case by checking if messages[0] is a dict (single) or list (batch).
-        Always returns a list of strings.
-        """
-        msgs = batch["messages"]
-        # Single example: msgs is a flat list of role/content dicts
-        if isinstance(msgs[0], dict):
-            return [tokenizer.apply_chat_template(
-                msgs, tokenize=False, add_generation_prompt=False
-            )]
-        # Batch: msgs is a list of message lists
-        return [
-            tokenizer.apply_chat_template(
-                m, tokenize=False, add_generation_prompt=False
-            )
-            for m in msgs
-        ]
+    # Named after the run, so v2 can never resume from a v1 checkpoint.
+    drive_dir = DRIVE_CHECKPOINTS / Path(checkpoint_dir).name
+
+    steps_per_epoch = math.ceil(
+        len(train_ds) / (t["per_device_batch_size"] * t["gradient_accumulation_steps"]))
+    warmup_steps = round(t["warmup_ratio"] * steps_per_epoch * t["epochs"])
 
     trainer = SFTTrainer(
         model=model,
         processing_class=tokenizer,
         train_dataset=train_ds,
-        eval_dataset=val_ds,
-        formatting_func=formatting_func,
-        callbacks=[DriveBackupCallback()],
+        callbacks=[DriveBackupCallback(drive_dir)],
         args=SFTConfig(
-            # ── Fino1 conversational format settings ──────────────
-            # formatting_func above applies Qwen3's chat template to
-            # the "messages" column and produces a "text" string for training
-            packing=t["packing"],              # False — no truncation risk
+            dataset_text_field="text",         # chat template already applied
+            packing=t["packing"],
             max_length=cfg["model"]["max_seq_length"],
 
             # ── Training hyperparameters ──────────────────────────
             num_train_epochs=t["epochs"],
-            learning_rate=t["learning_rate"],  # 2e-5 (Fino1) vs 5e-6 (Qwen2.5 run)
+            learning_rate=t["learning_rate"],
             per_device_train_batch_size=t["per_device_batch_size"],
             gradient_accumulation_steps=t["gradient_accumulation_steps"],
-            warmup_ratio=t["warmup_ratio"],
+            warmup_steps=warmup_steps,         # newer transformers has no warmup_ratio
             lr_scheduler_type=t["scheduler"],
             fp16=t["fp16"],
             bf16=t["bf16"],
@@ -262,64 +211,57 @@ def main(config_path: str, resume: bool = False):
 
             # ── Checkpoint / eval ─────────────────────────────────
             # eval_strategy="no" disables in-training eval (OOMs at seq=4096 without FA2)
-            # Eval runs separately after training via 00_setup_eval.py
-            eval_strategy=t.get("eval_strategy", "no"),
+            # Run 00_eval_qwen3.py after training instead.
+            eval_strategy="no",
             save_strategy="steps",
             save_steps=t["save_steps"],
             save_total_limit=t["save_total_limit"],
-            load_best_model_at_end=t.get("load_best_model_at_end", False),
-            metric_for_best_model="eval_loss",
-            greater_is_better=False,
             logging_steps=t["logging_steps"],
             output_dir=checkpoint_dir,
             report_to="wandb",
         ),
     )
 
-    # ── Resume logic (same as Project 1) ────────────────────────
+    # ── Loss on the assistant part only ─────────────────────────
+    trainer = train_on_responses_only(
+        trainer,
+        instruction_part="<|im_start|>user\n",
+        response_part="<|im_start|>assistant\n",
+    )
+    check_loss_mask(trainer, tokenizer)
+
+    # ── Resume ───────────────────────────────────────────────────
     resume_ckpt = None
     if resume:
-        local_ckpts = sorted(Path(checkpoint_dir).glob("checkpoint-*"))
-        drive_ckpts = (
-            sorted(Path(DRIVE_BACKUP_DIR).glob("checkpoint-*"))
-            if Path(DRIVE_BACKUP_DIR).exists() else []
-        )
-        if local_ckpts:
-            resume_ckpt = str(local_ckpts[-1])
-            print(f"\n[Resume] Resuming from local: {resume_ckpt}")
-        elif drive_ckpts:
-            latest = drive_ckpts[-1]
-            local_dest = Path(checkpoint_dir) / latest.name
-            local_dest.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(latest, local_dest, dirs_exist_ok=True)
-            resume_ckpt = str(local_dest)
-            print(f"\n[Resume] Restored from Drive: {latest} → {local_dest}")
-        else:
+        found = latest_checkpoint(checkpoint_dir, drive_dir)
+        if found is None:
             print("\n[Resume] No checkpoint found — starting from scratch")
+        else:
+            local = Path(checkpoint_dir) / found.name
+            if found != local:
+                shutil.copytree(found, local, dirs_exist_ok=True)
+            resume_ckpt = str(local)
+            print(f"\n[Resume] Resuming from {found}")
 
     # ── Train ────────────────────────────────────────────────────
-    print("\n[Train] Starting SFT (Fino1 / Qwen3-8B)...")
+    print("\n[Train] Starting SFT...")
     trainer.train(resume_from_checkpoint=resume_ckpt)
 
-    best_dir = str(Path(checkpoint_dir) / "best")
-    trainer.save_model(best_dir)
-    tokenizer.save_pretrained(best_dir)
-    print(f"\n✅ Best SFT model saved to {best_dir}")
-
-    # ── Gate check ───────────────────────────────────────────────
-    # Fino1 context: Qwen3-8B baseline is ~72% accuracy.
-    # After SFT we target ≥77% (+5pp) before moving to GRPO.
-    # (Fin-R1 achieved +6.3pp SFT gain from a 65.6% baseline.)
-    print(f"\n[Gate] Run eval to check if SFT improved over the 72% baseline.")
-    print(f"  Target: ≥77% accuracy (+5pp) before proceeding to GRPO.")
-    print(f"  Run: python scripts/00_setup_eval.py --model {best_dir}")
+    final_dir = Path(checkpoint_dir) / "final"
+    trainer.save_model(str(final_dir))
+    tokenizer.save_pretrained(str(final_dir))
+    if Path("/content/drive").exists():
+        shutil.copytree(final_dir, drive_dir / "final", dirs_exist_ok=True)
+    print(f"\n✅ SFT model saved to {final_dir}")
+    print(f"  Next: python scripts/00_eval_qwen3.py --model {final_dir} "
+          "--output results/sft_qwen3_v2/scores.json --tag sft")
 
     wandb.finish()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default="config/sft_qwen3_v1.yaml")
+    parser.add_argument("--config", default="config/sft_qwen3_v2.yaml")
     parser.add_argument("--resume", action="store_true",
                         help="Resume from latest checkpoint (local or Drive)")
     args = parser.parse_args()

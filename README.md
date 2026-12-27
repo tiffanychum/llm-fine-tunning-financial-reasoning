@@ -1,27 +1,61 @@
 # Financial Reasoning — LLM Fine-tuning (Fino1 / Qwen3-8B)
 
-Fine-tunes **Qwen3-8B** on financial numerical reasoning using a two-stage pipeline inspired by
-[Fino1](https://arxiv.org/abs/2502.08127) and [Fin-R1](https://arxiv.org/abs/2502.18909):
+Fine-tunes **Qwen3-8B** on financial numerical reasoning in two stages, following
+[Fin-o1](https://arxiv.org/abs/2502.08127) (first called Fino1):
 SFT teaches the reasoning **format**, GRPO teaches getting the **answer correct**.
 
-**Data:** [`TheFinAI/FinCoT`](https://huggingface.co/datasets/TheFinAI/FinCoT) — 5,841 quality-filtered examples with chain-of-thought traces  
+**Data:** [`TheFinAI/FinCoT`](https://huggingface.co/datasets/TheFinAI/FinCoT) (gated: accept its terms first)
 **Reference model:** [`TheFinAI/Fin-o1-8B`](https://huggingface.co/TheFinAI/Fin-o1-8B)
 
 ---
 
 ## Results
 
-| Model | Accuracy | `<think>` rate | `<answer>` rate | Notes |
-|---|---|---|---|---|
-| Qwen2.5-7B-Instruct (baseline) | 31.4% | 94% | 94% | Project 1 |
-| Qwen2.5-7B after SFT | 32.3% | 90.8% | 90% | Project 1 — LR too low, truncation issues |
-| Qwen3-8B (baseline, API) | **38.5%** | 0.8% | 99.7% | Project 2 — no thinking mode via API |
-| Qwen3-8B (baseline, local) | ~**72%** | ~4% | ~94% | Project 2 — with `enable_thinking=True` |
-| Qwen3-8B after SFT | _pending_ | | | Target: ≥77% (+5 pp) |
-| Qwen3-8B after SFT + GRPO | _pending_ | | | Target: ≥80% (+3 pp over SFT) |
-| Fin-R1 (same algorithm, 60k examples) | 75.2% | — | — | Reference from paper |
+### v2 (repaired data, 412-question frozen test set)
 
-All scores on the same 650-example `sft_val_v1.jsonl` held-out set.
+| Model | Accuracy | 95% interval |
+|---|---|---|
+| Qwen3-8B baseline | _to run_ | |
+| Qwen3-8B, old v1 checkpoint | _to run_ | |
+| Qwen3-8B after SFT v2 | _to run_ | |
+| Qwen3-8B after SFT v2 + GRPO | _to run_ | |
+
+### v1 (kept for the record, not reliable)
+
+| Model | Accuracy | Notes |
+|---|---|---|
+| Qwen2.5-7B-Instruct (baseline) | 31.4% | |
+| Qwen2.5-7B after SFT | 32.3% | |
+| Qwen3-8B (baseline, API) | 38.5% | almost no reasoning, and an extra prompt instruction |
+
+An audit of v1 found these problems, so its scores should not be quoted as model quality:
+
+- **Wrong labels.** The extraction regex could not read "2014" and returned "201". 11.7% of
+  validation labels were pieces of years, and 16.3% did not appear in their own reasoning.
+- **Missing evidence.** Evaluation cut the context to 3,000 characters. 78% of validation
+  contexts were longer.
+- **Leakage.** 29 of 650 validation questions were exact copies of training questions, and
+  435 shared a document with training.
+- **Unsupported claim.** An earlier README gave a 72% Qwen3-8B baseline. No saved run supports it.
+
+---
+
+## Compared with the Fin-o1 paper
+
+| | Fin-o1 paper (v3) | This project |
+|---|---|---|
+| Base model | Qwen3-8B (also 14B) | Qwen3-8B |
+| Data | FinCoT: 7,686 SFT + 1,500 RL examples | FinCoT subset: 3,490 train, 805 RL, after label checks |
+| Stages | SFT, then GRPO | SFT, then GRPO |
+| SFT epochs | 3 | 3 |
+| SFT learning rate | 5e-6 | 2e-5 |
+| Answer format | Written final answer | One number in `<answer>` |
+| GRPO reward | GPT-4o judges accuracy and logic, plus format and length | Rules: 80% numeric accuracy, 20% format |
+| Hardware for RL | 3 GPUs | 1 GPU, 4-bit QLoRA |
+| Evaluation | FinQA, DM-Simplong, XBRL-Math, DM-Complong, with an LLM judge | Held-out FinCoT documents, 1% numeric match |
+
+Scores here cannot be compared with the paper's (Qwen3-8B 62.11 and Fin-o1-8B 73.03 on FinQA),
+because the test set and the scoring are different.
 
 ---
 
@@ -29,28 +63,33 @@ All scores on the same 650-example `sft_val_v1.jsonl` held-out set.
 
 ```
 ├── config/
-│   ├── sft_qwen3_v1.yaml        # Fino1 SFT hyperparameters (active)
+│   ├── sft_qwen3_v2.yaml        # SFT hyperparameters (active)
+│   ├── sft_qwen3_v1.yaml        # old run, kept for the record
 │   ├── sft_v1.yaml              # Project 1 SFT config (Qwen2.5-7B)
-│   └── grpo_v1.yaml             # GRPO hyperparameters
+│   ├── grpo_v2.yaml             # GRPO hyperparameters (active)
+│   └── grpo_v1.yaml             # old config
 ├── data/
 │   ├── raw/                     # downloaded datasets (gitignored)
 │   └── processed/               # filtered/formatted splits (gitignored)
-│       ├── sft_train_v1.jsonl   # 5,841 training examples
-│       ├── sft_val_v1.jsonl     # 650 validation examples (eval set)
-│       └── rl_raw.jsonl         # 1,319 examples for GRPO
+│       ├── sft_train_v2.jsonl   # 3,490 training examples
+│       ├── sft_val_v2.jsonl     # 206 examples, for decisions during development
+│       ├── sft_test_v2.jsonl    # 412 examples, frozen test set
+│       └── rl_raw_v2.jsonl      # 805 examples for GRPO
 ├── scripts/
 │   ├── 00_eval_qwen3.py         # Colab eval — Qwen3 (GPU, enable_thinking)
 │   ├── 00_eval_qwen3_local.py   # Local eval — Qwen3 via OpenRouter API
 │   ├── 00_setup_eval.py         # Project 1 eval (Qwen2.5)
 │   ├── 00_setup_eval_local.py   # Project 1 local eval (OpenRouter/Poe)
-│   ├── 01_data_pipeline.py      # FinCoT download → filter → split
-│   ├── 02_sft_qwen3.py          # Fino1-style SFT (active)
+│   ├── 01_data_pipeline.py      # FinCoT → check labels → filter → split by document
+│   ├── 02_sft_qwen3.py          # SFT (active)
 │   ├── 02_sft_train.py          # Project 1 SFT (Qwen2.5)
 │   ├── 03_grpo_train.py         # GRPO reinforcement learning
-│   └── utils.py                 # Shared scoring (extract_number, score_completion)
+│   ├── labels.py                # Finds and checks the numeric answer
+│   └── utils.py                 # Shared prompt, scoring and checkpoint helpers
+├── tests/                       # python -m unittest discover tests
 ├── results/
 │   ├── baseline/                # Qwen2.5-7B baseline scores
-│   ├── baseline_qwen3/          # Qwen3-8B baseline scores  ← current
+│   ├── baseline_qwen3/          # Qwen3-8B v1 API baseline (not reliable)
 │   └── baseline_local/          # Local API-based baselines
 ├── colab_qwen3_fino1.ipynb      # Main Colab notebook (Fino1 / Qwen3-8B)
 ├── .env.example                 # Copy to .env and fill in API keys
@@ -76,10 +115,10 @@ All scores on the same 650-example `sft_val_v1.jsonl` held-out set.
 |---|---|---|
 | **LoRA** (Low-Rank Adaptation) | rank=16, alpha=16, 7 modules | Trains <0.2% of parameters; full fine-tuning would OOM on A100 |
 | **4-bit NF4 quantization** | `load_in_4bit: true` | Halves VRAM vs bf16; enables 4096 context on A100 40 GB |
-| **Gradient accumulation** | steps=16, batch=1 | Effective batch size of 16 matching Fino1, without the VRAM cost |
-| **Completion-only loss** | `completion_only_loss=True` | Loss computed on assistant responses only — model doesn't waste capacity memorising the financial context |
+| **Gradient accumulation** | steps=16, batch=1 | Effective batch size of 16, without the VRAM cost |
+| **Response-only loss** | `train_on_responses_only()` | Loss computed on assistant responses only — model doesn't waste capacity memorising the financial context |
 | **No packing** | `packing: false` | Each example is its own sequence; eliminates cross-example contamination that degraded format rates in Project 1 |
-| **Cosine LR schedule** | warmup 5%, LR=2e-5 | Fino1 model card value; 4× higher than the 5e-6 that failed to converge in Project 1 |
+| **Cosine LR schedule** | warmup 5%, LR=2e-5 | Our choice for QLoRA; the Fin-o1 paper reports 5e-6 |
 | **GRPO** (Group Relative Policy Optimisation) | G=8, KL=0.02 | Verifiable reward (numeric answer within 1%) replaces preference pairs; more stable than PPO for this task |
 
 ### Experiment Tracking & Evaluation
@@ -87,7 +126,7 @@ All scores on the same 650-example `sft_val_v1.jsonl` held-out set.
 |---|---|
 | [Weights & Biases](https://wandb.ai) | Loss curves, reward/entropy monitoring, run comparison across experiments |
 | [OpenRouter](https://openrouter.ai) | API-based baseline eval locally (no GPU) — calls `qwen/qwen3-8b` directly |
-| `scripts/utils.py` | Shared `score_completion()` + `extract_number()` — same scoring used by training rewards and eval scripts |
+| `scripts/utils.py` | Shared `score_completion()` + `extract_number()` — same number reading in rewards and eval |
 
 ### Reasoning Format
 The model is trained to produce structured chain-of-thought output:
@@ -105,32 +144,14 @@ The model is trained to produce structured chain-of-thought output:
 
 ### Colab (training — requires A100)
 
-```python
-# 1. Clone repo and install
-!git clone https://github.com/<your-username>/llm-fine-tunning-financial-reasoning.git
-%cd llm-fine-tunning-financial-reasoning
-!pip install 'unsloth[colab-new] @ git+https://github.com/unslothai/unsloth.git' -q
-!pip install trl>=0.12.0 transformers>=4.45.0 datasets peft wandb python-dotenv -q
-
-# 2. Authenticate
-import os
-os.environ["WANDB_API_KEY"] = "your_key"
-os.environ["HF_TOKEN"]      = "your_token"
-
-# 3. Upload data to Google Drive, then run in order:
-!python scripts/01_data_pipeline.py          # regenerate processed splits
-!python scripts/02_sft_qwen3.py \
-    --config config/sft_qwen3_v1.yaml        # ~4-6h SFT
-!python scripts/00_eval_qwen3.py \
-    --model checkpoints/sft_qwen3/best \
-    --output results/sft_qwen3/scores.json \
-    --tag sft                                # eval SFT vs baseline
-!python scripts/03_grpo_train.py \
-    --config config/grpo_v1.yaml             # ~6-10h GRPO
-!python scripts/00_eval_qwen3.py \
-    --model checkpoints/grpo_qwen3/best \
-    --output results/grpo_qwen3/scores.json \
-    --tag grpo                               # final eval
+```bash
+python scripts/00_eval_qwen3.py --model unsloth/Qwen3-8B --tag baseline
+python scripts/02_sft_qwen3.py --config config/sft_qwen3_v2.yaml
+python scripts/00_eval_qwen3.py --model checkpoints/sft_qwen3_v2/final \
+    --output results/sft_qwen3_v2/scores.json --tag sft
+python scripts/03_grpo_train.py --config config/grpo_v2.yaml
+python scripts/00_eval_qwen3.py --model checkpoints/grpo_qwen3_v2/final \
+    --output results/grpo_qwen3_v2/scores.json --tag grpo
 ```
 
 Open `colab_qwen3_fino1.ipynb` for the full step-by-step notebook.
@@ -144,10 +165,11 @@ pip install datasets openai wandb tqdm python-dotenv
 # Set OpenRouter key
 export OPENROUTER_API_KEY=sk-or-...
 
-# Regenerate val set (one-time)
-WANDB_MODE=disabled python scripts/01_data_pipeline.py
+# Make the v2 data from the v1 files (or leave out --from-v1 to download FinCoT)
+python scripts/01_data_pipeline.py --from-v1
+python -m unittest discover tests
 
-# Run Qwen3-8B baseline via OpenRouter (~30 min, resumes if interrupted)
+# Qwen3-8B via OpenRouter. A quick look only: not comparable with GPU scores.
 python scripts/00_eval_qwen3_local.py
 
 # Quick sanity check (10 examples)
@@ -156,18 +178,14 @@ python scripts/00_eval_qwen3_local.py --limit 10
 
 ---
 
-## Fino1 Approach — What Changed from Project 1
+## What Changed from Project 1
 
-| | Project 1 (Qwen2.5-7B) | Project 2 (Qwen3-8B / Fino1) |
+| | Project 1 (Qwen2.5-7B) | Project 2 (Qwen3-8B) |
 |---|---|---|
-| Base model | Qwen2.5-7B-Instruct | **Qwen3-8B** |
-| Baseline accuracy | 31.4% | **~72%** (local) |
-| Data format | Raw text (manual `<\|im_start\|>` tokens) | **Conversational messages dict** |
-| Chat template | Hand-built strings | **TRL auto-applies Qwen3 template** |
-| Learning rate | 5e-6 (too low — loss never converged) | **2e-5** (Fino1 value) |
-| max_seq_length | 2048 (OOM fix — truncated `<answer>` tags) | **4096** (4-bit loading) |
-| Packing | True (caused format degradation) | **False** (per-example sequences) |
-| Loss | Computed over full sequence | **Assistant turn only** (`completion_only_loss=True`) |
+| Learning rate | 5e-6 | 2e-5 |
+| max_seq_length | 2048 | 4096 (4-bit loading) |
+| Packing | True | False |
+| Loss | Full sequence | Reasoning and answer only (v2) |
 
 ---
 
@@ -175,9 +193,9 @@ python scripts/00_eval_qwen3_local.py --limit 10
 
 | Phase | Gate | Action if missed |
 |---|---|---|
-| Data | ≥5,000 quality-filtered examples | Lower quality filter threshold |
-| SFT | Accuracy ≥77% (+5 pp over 72% baseline) | Check W&B loss curves; LR or format issue |
-| GRPO | ≥+3 pp over SFT | Verify reward > 0 and entropy > 0.15 in W&B |
+| Data | Tests pass; hand-check about 100 labels | Fix `labels.py` |
+| SFT | 95% interval is fully above the baseline's | Read the wrong answers in `samples.jsonl` |
+| GRPO | Higher than SFT on the same test set | Check reward and KL in W&B |
 
 ---
 
@@ -185,12 +203,12 @@ python scripts/00_eval_qwen3_local.py --limit 10
 
 | Decision | Choice | Why |
 |---|---|---|
-| Base model | Qwen3-8B | Native thinking mode; 72% pre-SFT baseline vs 31% for Qwen2.5-7B |
-| RL algorithm | GRPO | Financial answers are verifiable — no preference pairs needed (Fino1 / Fin-R1) |
+| Base model | Qwen3-8B | Native thinking mode, and the paper's base model |
+| RL algorithm | GRPO | Financial answers are verifiable — no preference pairs needed (Fin-o1 / Fin-R1) |
 | SFT before GRPO | Yes | GRPO-only without SFT warmup is significantly worse (Fin-R1 ablation) |
 | RL data | Solvable questions only | `filter_solvable()` keeps examples where SFT model gets ≥1/8 correct — matches Fin-R1 |
-| CoT data | `TheFinAI/FinCoT` (existing traces) | No API calls needed; 7,686 examples with pre-generated reasoning |
-| Difficulty filter | Heuristic rules | Removes trivially easy examples; aligned with Fino1's philosophy |
+| CoT data | `TheFinAI/FinCoT` (existing traces) | No API calls needed; reasoning is already written |
+| Difficulty filter | Heuristic rules | Removes trivially easy examples |
 
 ---
 

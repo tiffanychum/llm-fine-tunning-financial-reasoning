@@ -1,0 +1,50 @@
+# GRPO Training Configuration — v2
+# Always start from the SFT checkpoint, never from the base model
+
+experiment:
+  name: "grpo-qwen3-8b-v2"
+  tags: ["grpo", "qwen3-8b", "financial-reasoning"]
+
+model:
+  sft_checkpoint: "checkpoints/sft_qwen3_v2/final"
+  max_seq_length: 4096
+  load_in_4bit: true
+
+lora:
+  r: 16
+  lora_alpha: 16
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+
+data:
+  rl_path: "data/processed/rl_raw_v2.jsonl"
+
+training:
+  epochs: 3
+  learning_rate: 5.0e-7              # our choice; the Fin-o1 paper reports 5e-6
+  per_device_batch_size: 1
+  gradient_accumulation_steps: 8     # TRL needs batch × accumulation divisible by num_generations
+  num_generations: 8                 # G=8 attempts per question
+  max_completion_length: 1024        # FinCoT reasoning needs more than 512
+  temperature: 0.7                   # need exploration (not too deterministic)
+  kl_coef: 0.02                      # passed to TRL as beta; raise it if KL grows fast
+  save_steps: 50
+  save_total_limit: 3
+  logging_steps: 5
+
+reward:
+  format_weight: 0.2
+  accuracy_weight: 0.8
+  tolerance_exact: 0.01              # within 1% → reward 1.0
+  tolerance_close: 0.05              # within 5% → reward 0.5
+  tolerance_partial: 0.15            # within 15% → reward 0.2
+
+output:
+  checkpoint_dir: "checkpoints/grpo_qwen3_v2/"
+  results_dir:    "results/grpo_qwen3_v2/"
