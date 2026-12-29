@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from utils import answers_match, build_messages, extract_answer_from_tags, extract_number
+from utils import answers_match, build_messages, extract_answer_from_tags, read_answer
 
 REWARD_DEFAULTS = {
     "format_weight": 0.2,
@@ -46,10 +46,10 @@ def format_reward(completion: str) -> float:
 
 def accuracy_reward(completion: str, truth: str, cfg: dict) -> float:
     """Graded by relative error. Reads numbers exactly as the evaluation does."""
-    predicted = extract_number(extract_answer_from_tags(completion) or "")
+    answer = extract_answer_from_tags(completion)
     for tolerance, reward in (("tolerance_exact", 1.0), ("tolerance_close", 0.5),
                               ("tolerance_partial", 0.2)):
-        if answers_match(predicted, truth, cfg[tolerance]):
+        if answers_match(read_answer(answer, truth, cfg[tolerance]), truth, cfg[tolerance]):
             return reward
     return 0.0
 

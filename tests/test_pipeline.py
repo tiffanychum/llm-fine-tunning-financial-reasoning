@@ -66,6 +66,24 @@ class Scoring(unittest.TestCase):
         self.assertEqual(utils.extract_number("2015"), 2015)
         self.assertEqual(utils.extract_number("$3.5M"), 3.5e6)
 
+    def test_final_number_is_read_not_the_first(self):
+        right = [
+            (r"$$\frac{9,271}{20,435} \times 100 \approx 45.37\%$$ **Answer**: 45.37%", "45.37"),
+            ("The average 401(k) contribution is **$1,370,666.67**.", "1370666.67"),
+            ("**26.4%** of commitments as of December 31, 2013, were for the year 2015.", "26.36"),
+            ("Rent decreased by **$6 million** (or **0.94%**) from 2011 to 2012.", "-0.941"),
+            ("Investing cash flow decreased by **6.37%** from 2006 to 2007.", "6.37"),
+            ("The ratio is **0.922** (or **92.2%** when expressed as a percentage).", "0.922"),
+            ("The ratio is **1.36:1**.", "1.36"),
+            ("About **29.25%** of the total ($899,147 ÷ $3,077,509 × 100).", "29.22"),
+            ("It was $3.2 million", "3200000"), ("It was $3.2 million", "3.2"),
+        ]
+        for answer, truth in right:
+            self.assertEqual(self.outcome(answer, truth), "correct", answer)
+        for answer, truth in [("From 5 to 10, a rise of **100%**.", "5"), ("Sales rose 6%.", "-6"),
+                              ("**Answer:** 68%", "0.68"), ("between 4 and 9", "4")]:
+            self.assertNotEqual(self.outcome(answer, truth), "correct", answer)
+
     def test_empty_think_does_not_count(self):
         self.assertFalse(utils.score_completion("<think>\n<answer>1</answer>", "1")["has_think"])
         self.assertFalse(utils.score_completion("<think>\n\n</think><answer>1</answer>", "1")["has_think"])
