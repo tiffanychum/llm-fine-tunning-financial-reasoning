@@ -31,11 +31,19 @@ def batches(rows, size, seed):
 
 
 def collate(group, pad, device):
+    """Pad on the left, so every answer sits at the end and only those logits are needed."""
     width = max(len(ids) for ids, _ in group)
-    ids = torch.tensor([i + [pad] * (width - len(i)) for i, _ in group], device=device)
-    labels = torch.tensor([l + [-100] * (width - len(l)) for _, l in group], device=device)
-    mask = torch.tensor([[1] * len(i) + [0] * (width - len(i)) for i, _ in group], device=device)
+    ids = torch.tensor([[pad] * (width - len(i)) + i for i, _ in group], device=device)
+    labels = torch.tensor([[-100] * (width - len(l)) + l for _, l in group], device=device)
+    mask = torch.tensor([[0] * (width - len(i)) + [1] * len(i) for i, _ in group], device=device)
     return ids, mask, labels
+
+
+def answer_loss(model, ids, mask, labels):
+    """Same loss as the full version, without vocabulary-sized logits for every prompt token."""
+    keep = int((labels != -100).sum(1).max()) + 1
+    logits = model(input_ids=ids, attention_mask=mask, logits_to_keep=keep).logits[:, :-1].float()
+    return torch.nn.functional.cross_entropy(logits.flatten(0, 1), labels[:, 1 - keep:].flatten())
 
 
 def train(model, tok, rows, out, epochs=1, size=16, lr=2e-4, end="<|im_end|>"):
@@ -53,7 +61,7 @@ def train(model, tok, rows, out, epochs=1, size=16, lr=2e-4, end="<|im_end|>"):
             g["lr"] = lr * scale
         ids, mask, labels = collate(group, tok.pad_token_id, device)
         with torch.autocast(device.type, dtype=torch.bfloat16):
-            loss = model(input_ids=ids, attention_mask=mask, labels=labels).loss
+            loss = answer_loss(model, ids, mask, labels)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step()
