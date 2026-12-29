@@ -140,6 +140,24 @@ def workload(tests, prompts, n_requests, n_adapters, alpha=0.0, seed=0):
     return [(adapter_name(i), prompts[t][q]) for i, t, q in picks], [tests[t][q]["label"] for _, t, q in picks]
 
 
+def speed_workload(prompts, n_requests, n_adapters, alpha=0.0, seed=0):
+    """The same questions in the same order whatever n_adapters is; only the adapter names change.
+
+    The three tasks have prompts of very different lengths, so tying question to adapter (as
+    workload() does, for accuracy) would change the prompt mix along with the adapter count.
+    """
+    rng = random.Random(seed)
+    asked = [rng.choice(prompts[NAMES[k % len(NAMES)]]) for k in range(n_requests)]
+    rng.shuffle(asked)
+    rng = random.Random(seed + 1)
+    if alpha:
+        ids = rng.choices(range(n_adapters), popularity(n_adapters, alpha), k=n_requests)
+    else:
+        ids = [i % n_adapters for i in range(n_requests)]
+        rng.shuffle(ids)
+    return [(adapter_name(i), p) for i, p in zip(ids, asked)]
+
+
 def accuracy_of(out, labels):
     return round(sum(is_correct(r["text"], l) for r, l in zip(out, labels)) / len(labels), 4)
 
@@ -178,7 +196,9 @@ def scale(args, tests, prompts):
         most = max(args.counts) if slots else 0
         with Server(args.vllm, args.adapters, slots, most, f"/tmp/vllm_slots{slots}.log") as s:
             for n in (args.counts if slots else [0]):
-                reqs, _ = workload(tests, prompts, args.requests, n or 1)
+                if slots == 1 and n > 32:
+                    continue   # one slot is already the worst case at 32 adapters
+                reqs = speed_workload(prompts, args.requests, n or 1)
                 if not n:
                     reqs = [(MODEL, p) for _, p in reqs]
                 asyncio.run(run(reqs[:64], max_tokens=16))   # warm up
@@ -196,7 +216,7 @@ def latency(args, tests, prompts):
     with Server(args.vllm, args.adapters, args.latency_slots, n, "/tmp/vllm_latency.log") as s:
         for rate in args.rates:
             for count in (1, n):
-                reqs, _ = workload(tests, prompts, max(100, int(rate * 60)), count, alpha=1.0)
+                reqs = speed_workload(prompts, max(100, int(rate * 60)), count, alpha=1.0)
                 asyncio.run(run(reqs[:32], max_tokens=16))
                 _, m = asyncio.run(run(reqs, rate=rate))
                 save(args, "latency", {"slots": args.latency_slots, "adapters": count, "rate": rate, **m, **s.info})
@@ -212,7 +232,7 @@ if __name__ == "__main__":
     ap.add_argument("--counts", type=int, nargs="+", default=[1, 8, 32, 128, 256])
     ap.add_argument("--requests", type=int, default=512)
     ap.add_argument("--latency_slots", type=int, default=32)
-    ap.add_argument("--rates", type=float, nargs="+", default=[2, 4, 8])
+    ap.add_argument("--rates", type=float, nargs="+", default=[2, 4, 6])
     args = ap.parse_args()
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(MODEL)

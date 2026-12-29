@@ -9,7 +9,7 @@ import torch
 from peft import PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from bench import NAMES, adapter_name, save, workload
+from bench import NAMES, adapter_name, save, speed_workload
 from tasks import MODEL, build_prompt
 
 if __name__ == "__main__":
@@ -29,7 +29,7 @@ if __name__ == "__main__":
         model.load_adapter(f"{args.adapters}/{NAMES[i % len(NAMES)]}", adapter_name=adapter_name(i))
     model.eval()
     for n in args.counts:
-        reqs, _ = workload(tests, prompts, args.requests, n)
+        reqs = speed_workload(prompts, args.requests, n)
         groups = defaultdict(list)
         for name, p in reqs:
             groups[name].append(p)
