@@ -1,0 +1,368 @@
+{
+ "test-00017": {
+  "was": "0.0665",
+  "answer": "0.0665",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00026": {
+  "was": "6.37",
+  "answer": "-6.37",
+  "clear": true,
+  "note": "sign"
+ },
+ "test-00027": {
+  "was": "11.12",
+  "answer": "11.12",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00037": {
+  "was": "3.605",
+  "answer": "3.605",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00039": {
+  "was": "13",
+  "answer": "0.9286",
+  "clear": true,
+  "note": "wrong pick: 13:14"
+ },
+ "test-00042": {
+  "was": "31",
+  "answer": "31",
+  "clear": false,
+  "note": "\"return\" may be $214, 114% or 40.8%"
+ },
+ "test-00043": {
+  "was": "2.9",
+  "answer": "2.9",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00051": {
+  "was": "112",
+  "answer": "1.836",
+  "clear": true,
+  "note": "wrong pick: 112:61"
+ },
+ "test-00065": {
+  "was": "5.43",
+  "answer": "5.43",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00068": {
+  "was": "36.43",
+  "answer": "-36.43",
+  "clear": true,
+  "note": "sign"
+ },
+ "test-00086": {
+  "was": "14.67",
+  "answer": "14.67",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00095": {
+  "was": "0.94",
+  "answer": "-0.94",
+  "clear": true,
+  "note": "sign"
+ },
+ "test-00101": {
+  "was": "6.35",
+  "answer": "6.35",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00116": {
+  "was": "-6.40",
+  "answer": "-6.40",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00124": {
+  "was": "100.00",
+  "answer": "100.00",
+  "clear": false,
+  "note": "chart start value of 100, not a return"
+ },
+ "test-00131": {
+  "was": "35.16",
+  "answer": "35.16",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00147": {
+  "was": "10.82",
+  "answer": "10.82",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00148": {
+  "was": "16",
+  "answer": "16",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00153": {
+  "was": "86.3",
+  "answer": "3.16",
+  "clear": true,
+  "note": "wrong pick: label was an input"
+ },
+ "test-00155": {
+  "was": "33.33",
+  "answer": "33.33",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00160": {
+  "was": "3.8",
+  "answer": "-3.8",
+  "clear": true,
+  "note": "sign"
+ },
+ "test-00178": {
+  "was": "26.92",
+  "answer": "-26.92",
+  "clear": true,
+  "note": "sign: operating expenses fell"
+ },
+ "test-00179": {
+  "was": "201",
+  "answer": "201",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00182": {
+  "was": "25.67",
+  "answer": "-25.67",
+  "clear": true,
+  "note": "sign"
+ },
+ "test-00184": {
+  "was": "29.5",
+  "answer": "29.5",
+  "clear": false,
+  "note": "\"portion\" may be $29.5 million or 25.8%"
+ },
+ "test-00189": {
+  "was": "87.35",
+  "answer": "89.23",
+  "clear": true,
+  "note": "wrong pick: the reasoning rejects 87.35"
+ },
+ "test-00194": {
+  "was": "500",
+  "answer": "14",
+  "clear": true,
+  "note": "wrong pick: 500 from \"S&P 500\""
+ },
+ "test-00228": {
+  "was": "50",
+  "answer": "-50",
+  "clear": true,
+  "note": "sign"
+ },
+ "test-00230": {
+  "was": "25.15",
+  "answer": "-25.15",
+  "clear": true,
+  "note": "sign"
+ },
+ "test-00231": {
+  "was": "19.93",
+  "answer": "19.93",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00232": {
+  "was": "500",
+  "answer": "500",
+  "clear": false,
+  "note": "yes/no question"
+ },
+ "test-00235": {
+  "was": "4.3",
+  "answer": "149.2",
+  "clear": true,
+  "note": "wrong pick: 4.3 is given in the question"
+ },
+ "test-00240": {
+  "was": "203.07",
+  "answer": "203.07",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00242": {
+  "was": "25.68",
+  "answer": "-25.68",
+  "clear": true,
+  "note": "sign"
+ },
+ "test-00265": {
+  "was": "118.92",
+  "answer": "118.92",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00279": {
+  "was": "11.11",
+  "answer": "-11.11",
+  "clear": true,
+  "note": "sign"
+ },
+ "test-00282": {
+  "was": "500",
+  "answer": "500",
+  "clear": false,
+  "note": "yes/no question"
+ },
+ "test-00283": {
+  "was": "50.0",
+  "answer": "50.0",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00285": {
+  "was": "20.54",
+  "answer": "20.54",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00286": {
+  "was": "5.33",
+  "answer": "5.33",
+  "clear": false,
+  "note": "the reasoning reaches no clear answer"
+ },
+ "test-00289": {
+  "was": "4.49",
+  "answer": "4.49",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00295": {
+  "was": "1.4",
+  "answer": "-1.4",
+  "clear": true,
+  "note": "sign"
+ },
+ "test-00297": {
+  "was": "5.5",
+  "answer": "-5.5",
+  "clear": true,
+  "note": "sign"
+ },
+ "test-00308": {
+  "was": "7.44",
+  "answer": "-7.44",
+  "clear": true,
+  "note": "sign"
+ },
+ "test-00309": {
+  "was": "28500",
+  "answer": "9500",
+  "clear": true,
+  "note": "wrong pick: 28500 is given in the question"
+ },
+ "test-00311": {
+  "was": "39.304",
+  "answer": "39.304",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00312": {
+  "was": "-0.941",
+  "answer": "-0.941",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00315": {
+  "was": "7.443",
+  "answer": "7.443",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00326": {
+  "was": "70.495",
+  "answer": "70.495",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00330": {
+  "was": "23.1",
+  "answer": "23.1",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00336": {
+  "was": "100.00",
+  "answer": "100.00",
+  "clear": false,
+  "note": "chart start value of 100, not a return"
+ },
+ "test-00346": {
+  "was": "6.37",
+  "answer": "-6.37",
+  "clear": true,
+  "note": "sign"
+ },
+ "test-00351": {
+  "was": "12",
+  "answer": "12",
+  "clear": false,
+  "note": "\"portion\" may be $21 million or 16.9%"
+ },
+ "test-00364": {
+  "was": "0.31",
+  "answer": "0.31",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00367": {
+  "was": "49.90",
+  "answer": "191983967.94",
+  "clear": true,
+  "note": "wrong pick: 49.90 is given in the question"
+ },
+ "test-00370": {
+  "was": "108",
+  "answer": "-108",
+  "clear": true,
+  "note": "sign"
+ },
+ "test-00371": {
+  "was": "1.083",
+  "answer": "1.083",
+  "clear": false,
+  "note": "asks for several numbers"
+ },
+ "test-00376": {
+  "was": "401",
+  "answer": "1370666.67",
+  "clear": true,
+  "note": "wrong pick: 401 from \"401k\""
+ },
+ "test-00378": {
+  "was": "28.07",
+  "answer": "-28.07",
+  "clear": true,
+  "note": "sign"
+ },
+ "test-00389": {
+  "was": "5",
+  "answer": "0.3846",
+  "clear": true,
+  "note": "wrong pick: 5:13"
+ },
+ "test-00400": {
+  "was": "127",
+  "answer": "-127",
+  "clear": true,
+  "note": "sign"
+ }
+}

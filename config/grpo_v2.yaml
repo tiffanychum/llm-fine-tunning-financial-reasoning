@@ -23,7 +23,7 @@ lora:
     - down_proj
 
 data:
-  rl_path: "data/processed/rl_raw_v2.jsonl"
+  rl_path: "data/processed/rl_raw_v3.jsonl"   # from 01b_labels_v3.py
 
 training:
   epochs: 3

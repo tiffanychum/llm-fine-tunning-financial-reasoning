@@ -106,7 +106,7 @@ def final_readings(text: Optional[str]) -> list[float]:
     number can be an input. The final number is the one in \\boxed{}, else after
     "Answer:", else the last bold value, else the last number. Dates, years and notes on
     the method are skipped. The extra readings are only what the text itself says:
-    a unit word (3.2 million), both forms of a ratio (0.922 or 92.2%), and a decrease
+    a unit word (3.2 million), both forms of a ratio (0.922 or 92.2%, 13:14 or 0.929), and a decrease
     in words ("fell by 6%" may be labelled 6 or -6).
     """
     if not text:
@@ -140,6 +140,9 @@ def final_readings(text: Optional[str]) -> list[float]:
         unit = re.match(r"\s*(thousand|million|billion)", part[found[-1].end():], re.I)
         if unit:
             readings.append(value * _UNITS[unit.group(1).lower()])
+        pair = re.search(r"(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)$", part[:found[-1].end()])
+        if pair and float(pair[2]):
+            readings.append(float(pair[1]) / float(pair[2]))    # 13:14 is also 0.929
         whole = [float(n) for n in _NUMBER.findall(re.sub(r"[$%*]", " ", t))]
         for other in whole:
             if other and any(math.isclose(value * k, other, rel_tol=0.002) for k in (100, 0.01)):

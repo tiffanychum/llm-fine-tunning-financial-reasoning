@@ -74,17 +74,21 @@ because the test set and the scoring are different.
 │       ├── sft_train_v2.jsonl   # 3,490 training examples
 │       ├── sft_val_v2.jsonl     # 206 examples, for decisions during development
 │       ├── sft_test_v2.jsonl    # 412 examples, frozen test set
-│       └── rl_raw_v2.jsonl      # 805 examples for GRPO
+│       ├── rl_raw_v2.jsonl      # 805 examples for GRPO
+│       └── *_v3.jsonl           # same questions, better labels: 3,014 / 183 / 412 / 731
+│   └── test_labels_v3.json      # the 61 test labels changed or flagged by hand
 ├── scripts/
 │   ├── 00_eval_qwen3.py         # Colab eval — Qwen3 (GPU, enable_thinking)
 │   ├── 00_eval_qwen3_local.py   # Local eval — Qwen3 via OpenRouter API
 │   ├── 00_setup_eval.py         # Project 1 eval (Qwen2.5)
 │   ├── 00_setup_eval_local.py   # Project 1 local eval (OpenRouter/Poe)
 │   ├── 01_data_pipeline.py      # FinCoT → check labels → filter → split by document
+│   ├── 01b_labels_v3.py         # v2 data → v3 data: fixes signs, drops unclear labels
 │   ├── 02_sft_qwen3.py          # SFT (active)
 │   ├── 02_sft_train.py          # Project 1 SFT (Qwen2.5)
 │   ├── 03_grpo_train.py         # GRPO reinforcement learning
 │   ├── labels.py                # Finds and checks the numeric answer
+│   ├── label_rules.py           # The v3 label rules
 │   └── utils.py                 # Shared prompt, scoring and checkpoint helpers
 ├── tests/                       # python -m unittest discover tests
 ├── results/
@@ -155,6 +159,22 @@ python scripts/00_eval_qwen3.py --model checkpoints/grpo_qwen3_v2/final \
 ```
 
 Open `colab_qwen3_fino1.ipynb` for the full step-by-step notebook.
+
+### Labels v3
+
+```bash
+python scripts/01b_labels_v3.py                                   # after 01_data_pipeline.py
+python scripts/rescore.py results/<run>/<file>.jsonl --labels data/test_labels_v3.json
+```
+
+v2 still had three kinds of bad label: questions that ask for several numbers, the wrong
+sign (a 5% fall labelled both "5" and "-5"), and an input or a name read as the answer (500
+from "S&P 500"). For train, val and RL, `label_rules.py` fixes the sign and drops the rest.
+All 412 test questions stay: 27 labels were corrected by hand and 34 questions are marked as
+having no single clear answer, so report scores on all 412 and on the 378 clear ones.
+
+The labels are checked against the reasoning in FinCoT, not against the filings, so a
+mistake inside that reasoning is not found.
 
 ### Local (baseline eval — no GPU needed)
 
