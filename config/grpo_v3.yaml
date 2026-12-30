@@ -1,0 +1,44 @@
+# GRPO Training Configuration — v3
+# Starts from the base model: neither SFT run beat it. Not changed from the plan of v2:
+# 8 attempts per question, and a reward of 80% accuracy and 20% format.
+
+model:
+  name: "unsloth/Qwen3-8B"
+  max_seq_length: 4608               # prompts up to 2560 tokens + answers up to 2048
+  load_in_4bit: false                # bf16, as in the evaluation; vLLM and training share one copy
+  gpu_memory_utilization: 0.9
+
+lora:
+  r: 16
+  lora_alpha: 32                     # Unsloth's GRPO notebooks use alpha = 2r
+  target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+
+data:
+  # Only the questions that 04_generate.py --probe finds learnable are used
+  paths: ["data/processed/rl_raw_v3.jsonl", "data/processed/sft_train_v3.jsonl"]
+
+sampling:                            # the same in the probe and in training
+  temperature: 1.0
+  min_p: 0.1
+
+training:
+  epochs: 3
+  questions_per_step: 8              # 8 questions x 8 attempts = 64 answers generated at once
+  num_generations: 8
+  max_completion_length: 2048        # as in the evaluation; v2 had 1024, which cuts off Qwen3
+  learning_rate: 2.0e-5              # our choice; the Fin-o1 paper reports 5e-6 for far more steps
+  warmup_steps: 5
+  scheduler: "constant_with_warmup"  # so a run that stops at the time limit is still a normal run
+  max_grad_norm: 1.0
+  kl_coef: 0.0                       # TRL's default; saves a third model pass
+  save_steps: 20
+
+reward:
+  format_weight: 0.2
+  accuracy_weight: 0.8
+  tolerance_exact: 0.01              # within 1% → full reward, as in the evaluation
+  tolerance_close: 0.01              # v2 paid part of the reward for near misses, but the
+  tolerance_partial: 0.01            # evaluation does not
+
+output:
+  checkpoint_dir: "checkpoints/grpo_qwen3_v3/"

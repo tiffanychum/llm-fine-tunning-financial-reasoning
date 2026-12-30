@@ -66,7 +66,8 @@ because the test set and the scoring are different.
 │   ├── sft_qwen3_v2.yaml        # SFT hyperparameters (active)
 │   ├── sft_qwen3_v1.yaml        # old run, kept for the record
 │   ├── sft_v1.yaml              # Project 1 SFT config (Qwen2.5-7B)
-│   ├── grpo_v2.yaml             # GRPO hyperparameters (active)
+│   ├── grpo_v3.yaml             # GRPO hyperparameters (active): from the base model
+│   ├── grpo_v2.yaml             # old plan (from the SFT model), never run
 │   └── grpo_v1.yaml             # old config
 ├── data/
 │   ├── raw/                     # downloaded datasets (gitignored)
@@ -153,9 +154,7 @@ python scripts/00_eval_qwen3.py --model unsloth/Qwen3-8B --tag baseline
 python scripts/02_sft_qwen3.py --config config/sft_qwen3_v2.yaml
 python scripts/00_eval_qwen3.py --model checkpoints/sft_qwen3_v2/final \
     --output results/sft_qwen3_v2/scores.json --tag sft
-python scripts/03_grpo_train.py --config config/grpo_v2.yaml
-python scripts/00_eval_qwen3.py --model checkpoints/grpo_qwen3_v2/final \
-    --output results/grpo_qwen3_v2/scores.json --tag grpo
+for stage in setup probe speed train score; do bash scripts/run_grpo.sh $stage; done   # GRPO
 ```
 
 Open `colab_qwen3_fino1.ipynb` for the full step-by-step notebook.

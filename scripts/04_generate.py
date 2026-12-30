@@ -5,6 +5,10 @@ own answers, and to score several models in one engine.
     # own answers: 2 attempts per question, then 4 more where not both were right
     python scripts/04_generate.py --data data/processed/sft_train_v3.jsonl --out own.jsonl --own
 
+    # GRPO: which questions does the model get right only sometimes?
+    python scripts/04_generate.py --probe --minutes 35 --data data/processed/rl_raw_v3.jsonl \\
+        --data data/processed/sft_train_v3.jsonl --out probe.jsonl
+
     # scoring: greedy, one answer per question, for the base model and each adapter
     python scripts/04_generate.py --data data/processed/sft_val_v3.jsonl --out val.jsonl \\
         --adapter epoch1=checkpoints/x/checkpoint-190 --adapter epoch2=checkpoints/x/checkpoint-380
@@ -42,12 +46,14 @@ def needs_more(rows: list[dict]) -> set[str]:
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--data", required=True)
+    p.add_argument("--data", required=True, action="append", help="can be given more than once")
     p.add_argument("--out", required=True)
     p.add_argument("--backup", help="folder to copy --out to after each chunk")
     p.add_argument("--model", default="unsloth/Qwen3-8B")
     p.add_argument("--adapter", action="append", default=[], help="name=path")
-    p.add_argument("--own", action="store_true")
+    p.add_argument("--own", action="store_true", help="Qwen's recommended sampling")
+    p.add_argument("--probe", action="store_true", help="the sampling that GRPO uses")
+    p.add_argument("--minutes", type=float, help="stop the first attempts after this long")
     p.add_argument("--max_new_tokens", type=int, default=2048)
     p.add_argument("--chunk", type=int, default=400)
     p.add_argument("--limit", type=int)
@@ -57,7 +63,9 @@ def main() -> None:
     from vllm.lora.request import LoRARequest
 
     adapters = dict(a.split("=", 1) for a in args.adapter)
-    questions = read_jsonl(args.data)[:args.limit]
+    questions = [q for path in args.data for q in read_jsonl(path)][:args.limit]
+    several = args.own or args.probe
+    sampling = {"temperature": 1.0, "min_p": 0.1} if args.probe else {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
     lora = {"enable_lora": True, "max_lora_rank": 16, "max_loras": max(1, len(adapters))} if adapters else {}
     llm = LLM(model=args.model, dtype="bfloat16", max_model_len=8192, gpu_memory_utilization=0.93,
               enable_prefix_caching=True, seed=0, **lora)
@@ -65,7 +73,7 @@ def main() -> None:
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    def run(name: str, todo: list[dict], attempts: range) -> None:
+    def run(name: str, todo: list[dict], attempts: range, minutes: float | None = None) -> None:
         """One answer per question and attempt. Skips what is already in the file."""
         have = {(r["model"], r["id"], r["attempt"]) for r in read_jsonl(out)}
         jobs = [(q, a) for q in todo for a in attempts if (name, q["id"], a) not in have]
@@ -75,9 +83,8 @@ def main() -> None:
             part = jobs[i:i + args.chunk]
             prompts = [tok.apply_chat_template(build_messages(q), tokenize=False, add_generation_prompt=True,
                                                enable_thinking=True) for q, _ in part]
-            # Qwen's recommended sampling for thinking mode; greedy for scoring
-            params = [SamplingParams(temperature=0.6, top_p=0.95, top_k=20, seed=1000 + a,
-                                     max_tokens=args.max_new_tokens) if args.own else
+            # greedy for scoring
+            params = [SamplingParams(**sampling, seed=1000 + a, max_tokens=args.max_new_tokens) if several else
                       SamplingParams(temperature=0.0, max_tokens=args.max_new_tokens) for _, a in part]
             results = llm.generate(prompts, params, lora_request=request, use_tqdm=False)
             with open(out, "a", encoding="utf-8") as f:
@@ -97,9 +104,12 @@ def main() -> None:
             done, took = i + len(part), time.time() - start
             print(f"[{name}] {done}/{len(jobs)} answers, {right / done:.1%} right, {written / took:.0f} tokens/s, "
                   f"{took / 60:.1f} min, about {took / done * (len(jobs) - done) / 60:.0f} min left", flush=True)
+            if minutes and took / 60 > minutes and done < len(jobs):
+                print(f"Stopped after {minutes} min", flush=True)
+                return
 
-    if args.own:
-        run("base", questions, range(FIRST))
+    if several:
+        run("base", questions, range(FIRST), args.minutes)
         hard = needs_more(read_jsonl(out))
         print(f"{len(hard)} of {len(questions)} questions get {MORE} more attempts", flush=True)
         run("base", [q for q in questions if q["id"] in hard], range(FIRST, FIRST + MORE))

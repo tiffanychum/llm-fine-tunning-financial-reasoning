@@ -1,26 +1,36 @@
 """
 GRPO Training
 Teaches the model to get answers CORRECT through trial and error (8 attempts per question).
-Always starts from the SFT checkpoint.
+Starts from the base Qwen3-8B, because SFT did not beat it (see the README).
 
 Usage:
     python scripts/03_grpo_train.py --test-rewards            # no GPU needed
-    python scripts/03_grpo_train.py --config config/grpo_v2.yaml
+    python scripts/04_generate.py --probe --data <questions> --out probe.jsonl
+    python scripts/03_grpo_train.py --probe probe.jsonl --max_steps 3     # speed test
+    python scripts/03_grpo_train.py --probe probe.jsonl [--resume]
 
 Outputs:
-    checkpoints/grpo_qwen3_v2/final/    — the adapter after the last step
+    checkpoints/grpo_qwen3_v3/checkpoint-N/   — copied to Drive when saved
+    checkpoints/grpo_qwen3_v3/log.jsonl       — reward, answer length and time per step
 
-Score it with scripts/00_eval_qwen3.py, the same script used for the baseline and SFT.
+Choose the checkpoint on the validation questions with 04_generate.py and 06_compare.py.
 """
 
 import argparse
 import json
+import math
+import os
 import re
+import shutil
 import sys
+import time
+from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from utils import answers_match, build_messages, extract_answer_from_tags, read_answer
+from utils import answers_match, build_messages, extract_answer_from_tags, latest_checkpoint, read_answer
+
+DRIVE_CHECKPOINTS = Path("/content/drive/MyDrive/Colab Notebooks/checkpoints")
 
 REWARD_DEFAULTS = {
     "format_weight": 0.2,
@@ -100,138 +110,174 @@ def build_prompt(tokenizer, example: dict) -> str:
         build_messages(example), tokenize=False, add_generation_prompt=True, enable_thinking=True)
 
 
-def filter_solvable(examples, model, tokenizer, max_new_tokens: int, n_attempts: int = 8) -> list[dict]:
+def learnable(probe: list[dict], max_prompt_tokens: int) -> list[str]:
     """
-    Keep only questions the SFT model gets right in at least 1 of 8 attempts.
-    GRPO cannot learn from a question where every attempt gets the same reward.
-    """
-    import torch
-    from tqdm import tqdm
+    Ids of the questions that the model gets right in some attempts and wrong in others.
 
-    cfg, solvable = REWARD_DEFAULTS, []
-    print(f"\n[RL Filter] Testing {len(examples)} questions ({n_attempts} attempts each)...")
-    for example in tqdm(examples):
-        inputs = tokenizer(build_prompt(tokenizer, example), return_tensors="pt").to(model.device)
-        with torch.no_grad():
-            outputs = model.generate(
-                **inputs,
-                max_new_tokens=max_new_tokens,
-                temperature=0.8,
-                do_sample=True,
-                num_return_sequences=n_attempts,
-                pad_token_id=tokenizer.pad_token_id,
-            )
-        texts = tokenizer.batch_decode(
-            outputs[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
-        if any(accuracy_reward(t, example["answer"], cfg) == 1.0 for t in texts):
-            solvable.append(example)
-    print(f"  Solvable: {len(solvable)} / {len(examples)}")
-    return solvable
+    GRPO learns from the difference between attempts. A question that is always right, or
+    never right (often a bad label), gives every attempt the same reward and teaches nothing.
+    """
+    results, tokens = defaultdict(list), {}
+    for r in probe:
+        results[r["id"]].append(r["correct"])
+        tokens[r["id"]] = r["prompt_tokens"]
+    return sorted(i for i, c in results.items()
+                  if any(c) and not all(c) and tokens[i] <= max_prompt_tokens)
 
 
 # ─────────────────────────────────────────────────────────────────
 # GRPO training
 # ─────────────────────────────────────────────────────────────────
 
-def main(config_path: str) -> None:
+def make_callback(base_class, folder: Path, max_minutes: float | None):
+    """Logs each step, copies checkpoints to Drive, and stops in time to save the last one."""
+    class Progress(base_class):
+        def __init__(self):
+            self.start = self.last = None
+
+        def on_step_begin(self, args, state, control, **kwargs):
+            self.start = self.start or time.time()
+            self.last = time.time()
+
+        def on_step_end(self, args, state, control, **kwargs):
+            now = time.time()
+            self.seconds, minutes = now - self.last, (now - self.start) / 60
+            left = (state.max_steps - state.global_step) * self.seconds / 60
+            print(f"[step {state.global_step}/{state.max_steps}] {self.seconds:.0f}s, "
+                  f"{minutes:.0f} min so far, about {left:.0f} min left", flush=True)
+            if max_minutes and minutes + self.seconds / 60 > max_minutes:
+                print(f"Time limit of {max_minutes} min reached: saving and stopping", flush=True)
+                control.should_save = control.should_training_stop = True
+
+        def on_log(self, args, state, control, logs=None, **kwargs):
+            row = {"step": state.global_step, "seconds": round(getattr(self, "seconds", 0), 1),
+                   **{k: v for k, v in (logs or {}).items() if isinstance(v, (int, float))}}
+            with open(folder / "log.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+            if DRIVE_CHECKPOINTS.parent.exists():
+                (DRIVE_CHECKPOINTS / folder.name).mkdir(parents=True, exist_ok=True)
+                shutil.copy(folder / "log.jsonl", DRIVE_CHECKPOINTS / folder.name)
+
+        def on_save(self, args, state, control, **kwargs):
+            name = f"checkpoint-{state.global_step}"
+            if DRIVE_CHECKPOINTS.parent.exists():
+                shutil.copytree(folder / name, DRIVE_CHECKPOINTS / folder.name / name, dirs_exist_ok=True)
+                print(f"  {name} copied to Drive", flush=True)
+
+    return Progress()
+
+
+def main(args) -> None:
     assert run_reward_tests(), "❌ Reward function tests failed — fix before training."
     print("✅ All reward tests passed.")
 
+    os.environ.setdefault("UNSLOTH_VLLM_STANDBY", "1")   # vLLM frees its cache while we train
     from unsloth import FastLanguageModel  # must be first — patches trl/transformers/peft
-    import wandb
     import yaml
     from datasets import Dataset
-    from dotenv import load_dotenv
+    from transformers import TrainerCallback
     from trl import GRPOConfig, GRPOTrainer
+    from vllm import SamplingParams
 
-    load_dotenv()
-    with open(config_path, encoding="utf-8") as f:
+    with open(args.config, encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
+    m, l, t, smp = cfg["model"], cfg["lora"], cfg["training"], cfg["sampling"]
 
-    wandb.init(project="financial-reasoning-ft", name=cfg["experiment"]["name"],
-               tags=cfg["experiment"]["tags"], config=cfg)
+    # ── Questions ────────────────────────────────────────────────
+    questions = {}
+    for path in cfg["data"]["paths"]:
+        with open(path, encoding="utf-8") as f:
+            questions.update((r["id"], r) for r in map(json.loads, f))
+    with open(args.probe, encoding="utf-8") as f:
+        ids = learnable([json.loads(line) for line in f], m["max_seq_length"] - t["max_completion_length"])
+    print(f"\n[Data] {len(ids)} questions are right in some attempts and wrong in others")
+    if len(ids) < t["questions_per_step"]:
+        raise RuntimeError("Too few questions to train on")
 
-    # The SFT checkpoint already holds the LoRA adapter, and GRPO keeps training it.
-    print(f"\n[Setup] Loading SFT checkpoint: {cfg['model']['sft_checkpoint']}")
+    # ── Model: one copy of the weights, shared by vLLM and the trainer ──
     model, tokenizer = FastLanguageModel.from_pretrained(
-        model_name=cfg["model"]["sft_checkpoint"],
-        max_seq_length=cfg["model"]["max_seq_length"],
-        load_in_4bit=cfg["model"]["load_in_4bit"],
-    )
+        model_name=m["name"], max_seq_length=m["max_seq_length"], load_in_4bit=m["load_in_4bit"],
+        fast_inference=True, max_lora_rank=l["r"], gpu_memory_utilization=m["gpu_memory_utilization"])
     model = FastLanguageModel.get_peft_model(
-        model,
-        r=cfg["lora"]["r"],
-        lora_alpha=cfg["lora"]["lora_alpha"],
-        target_modules=cfg["lora"]["target_modules"],
-        use_gradient_checkpointing="unsloth",
-        random_state=42,
-    )
-
-    t = cfg["training"]
-    # In the run's own folder, so a new SFT checkpoint never reuses an old filter result.
-    checkpoint_dir = Path(cfg["output"]["checkpoint_dir"])
-    solvable_path  = checkpoint_dir / "rl_solvable.jsonl"
-    if solvable_path.exists():
-        with open(solvable_path, encoding="utf-8") as f:
-            solvable = [json.loads(line) for line in f]
-        print(f"\n[RL Filter] Loaded {len(solvable)} solvable questions from {solvable_path}")
-    else:
-        with open(cfg["data"]["rl_path"], encoding="utf-8") as f:
-            questions = [json.loads(line) for line in f]
-        # Prompt and completion must fit together
-        room = cfg["model"]["max_seq_length"] - t["max_completion_length"]
-        questions = [q for q in questions if len(tokenizer(build_prompt(tokenizer, q))["input_ids"]) <= room]
-        FastLanguageModel.for_inference(model)
-        solvable = filter_solvable(questions, model, tokenizer, t["max_completion_length"])
-        FastLanguageModel.for_training(model)
-        checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        with open(solvable_path, "w", encoding="utf-8") as f:
-            for example in solvable:
-                f.write(json.dumps(example) + "\n")
+        model, r=l["r"], lora_alpha=l["lora_alpha"], target_modules=l["target_modules"],
+        use_gradient_checkpointing="unsloth", random_state=42)
 
     dataset = Dataset.from_list([
-        {"prompt": build_prompt(tokenizer, ex), "answer": str(ex["answer"])} for ex in solvable])
+        {"prompt": build_prompt(tokenizer, questions[i]), "answer": str(questions[i]["answer"])} for i in ids])
+
+    folder = Path(cfg["output"]["checkpoint_dir"])
+    folder.mkdir(parents=True, exist_ok=True)
+    steps = args.max_steps or math.ceil(len(ids) / t["questions_per_step"] * t["epochs"])
+    speed_test = args.max_steps is not None
 
     trainer = GRPOTrainer(
         model=model,
         processing_class=tokenizer,
         reward_funcs=[make_reward(cfg["reward"])],
         train_dataset=dataset,
+        callbacks=[make_callback(TrainerCallback, folder, args.max_minutes)],
         args=GRPOConfig(
-            num_train_epochs=t["epochs"],
+            max_steps=steps,
             learning_rate=t["learning_rate"],
-            per_device_train_batch_size=t["per_device_batch_size"],
-            gradient_accumulation_steps=t["gradient_accumulation_steps"],
+            warmup_steps=min(t["warmup_steps"], steps - 1),
+            lr_scheduler_type=t["scheduler"],
+            optim="adamw_8bit" if not args.cpu_test else "adamw_torch",
+            max_grad_norm=t["max_grad_norm"],
+            # TRL generates for all questions of a step at once, then trains on them in parts
+            per_device_train_batch_size=t["num_generations"],
+            gradient_accumulation_steps=t["questions_per_step"],
             num_generations=t["num_generations"],
+            max_prompt_length=None,             # long prompts were left out above, never cut
             max_completion_length=t["max_completion_length"],
-            temperature=t["temperature"],
+            temperature=smp["temperature"],
             beta=t["kl_coef"],
-            bf16=True,
+            bf16=not args.cpu_test,
+            use_cpu=args.cpu_test,
+            save_strategy="no" if speed_test else "steps",
             save_steps=t["save_steps"],
-            save_total_limit=t["save_total_limit"],
-            logging_steps=t["logging_steps"],
-            output_dir=str(checkpoint_dir),
-            report_to="wandb",
+            logging_steps=1,
+            output_dir=str(folder),
+            report_to="none",
+            seed=42,
+            **({} if args.cpu_test else {"vllm_sampling_params": SamplingParams(
+                min_p=smp["min_p"], top_p=1.0, top_k=-1, seed=42,
+                stop=[tokenizer.eos_token], include_stop_str_in_output=True)}),
         ),
     )
 
-    print("\n[Train] Starting GRPO...")
-    trainer.train()
+    resume = None
+    if args.resume:
+        found = latest_checkpoint(folder, DRIVE_CHECKPOINTS / folder.name)
+        if found:
+            local = folder / found.name
+            if found != local:
+                shutil.copytree(found, local, dirs_exist_ok=True)
+            resume = str(local)
+            print(f"\n[Resume] from {found}")
 
-    final_dir = checkpoint_dir / "final"
-    trainer.save_model(str(final_dir))
-    tokenizer.save_pretrained(str(final_dir))
-    print(f"\n✅ GRPO model saved to {final_dir}")
-    print(f"  Next: python scripts/00_eval_qwen3.py --model {final_dir} "
-          "--output results/grpo_qwen3_v2/scores.json --tag grpo")
-    wandb.finish()
+    print(f"\n[Train] {steps} steps of {t['questions_per_step']} questions x {t['num_generations']} attempts")
+    trainer.train(resume_from_checkpoint=resume)
+    if speed_test:
+        seconds = [json.loads(line)["seconds"] for line in open(folder / "log.jsonl")][1:steps]
+        full = math.ceil(len(ids) / t["questions_per_step"] * t["epochs"])
+        each = sum(seconds) / max(1, len(seconds))
+        print(f"SPEED {each:.0f}s per step; {len(ids)} questions, {full} steps = {full * each / 3600:.1f} h")
+        (folder / "log.jsonl").rename(folder / "speed_test.jsonl")
+    print("GRPO FINISHED", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default="config/grpo_v2.yaml")
+    parser.add_argument("--config", default="config/grpo_v3.yaml")
+    parser.add_argument("--probe", help="attempts made by 04_generate.py --probe")
+    parser.add_argument("--max_steps", type=int, help="speed test: train this many steps, save nothing")
+    parser.add_argument("--max_minutes", type=float, help="save and stop after this long")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--cpu_test", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--test-rewards", action="store_true", help="Run the reward tests and stop")
     args = parser.parse_args()
     if args.test_rewards:
         sys.exit(0 if run_reward_tests() else 1)
-    main(args.config)
+    if not args.probe:
+        parser.error("--probe is needed")
+    main(args)

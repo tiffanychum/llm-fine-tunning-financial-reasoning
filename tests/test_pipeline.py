@@ -174,6 +174,19 @@ class OwnAnswers(unittest.TestCase):
 
 
 class Rewards(unittest.TestCase):
+    def test_near_misses_get_no_accuracy_reward(self):
+        import yaml
+        cfg = yaml.safe_load((ROOT / "config/grpo_v3.yaml").read_text())
+        reward = grpo.make_reward(cfg["reward"])
+        texts = [f"<think>x</think><answer>{a}</answer>" for a in ("17.2", "17.5", "-17.14")] + ["<think>cut off"]
+        self.assertEqual([round(r, 2) for r in reward(texts, ["17.14"] * 4)], [1.0, 0.2, 0.2, 0.0])
+
+    def test_only_questions_with_mixed_results_are_used(self):
+        rows = [("always", [1, 1]), ("never", [0, 0, 0]), ("mixed", [1, 0, 1]), ("long", [1, 0])]
+        probe = [{"id": i, "correct": bool(c), "prompt_tokens": 9000 if i == "long" else 900}
+                 for i, results in rows for c in results]
+        self.assertEqual(grpo.learnable(probe, 2560), ["mixed"])
+
     def test_reward_cases(self):
         self.assertTrue(grpo.run_reward_tests())
 
