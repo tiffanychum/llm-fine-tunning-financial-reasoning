@@ -11,14 +11,28 @@ SFT teaches the reasoning **format**, GRPO teaches getting the **answer correct*
 
 ## Results
 
-### v2 (repaired data, 412-question frozen test set)
+### v3 (corrected labels, 378 test questions with one clear answer)
 
-| Model | Accuracy | 95% interval |
-|---|---|---|
-| Qwen3-8B baseline | _to run_ | |
-| Qwen3-8B, old v1 checkpoint | _to run_ | |
-| Qwen3-8B after SFT v2 | _to run_ | |
-| Qwen3-8B after SFT v2 + GRPO | _to run_ | |
+All three models ran in the same setup (vLLM, greedy, A100). p is an exact paired test against the base model.
+
+| Model | Right | Accuracy | 95% interval | p |
+|---|---|---|---|---|
+| Qwen3-8B | 321 | 84.9% | 81.0% to 88.2% | |
+| GRPO from the base model (step 20) | 331 | 87.6% | 83.9% to 90.5% | 0.11 |
+| SFT on the base model's own right answers (epoch 1) | 328 | 86.8% | 83.0% to 89.8% | 0.30 |
+
+- **No clear winner.** Both models score higher than the base, but the gaps could be chance. The
+  comparison on these 378 questions was fixed beforehand. On all 412 questions, 34 of which have no
+  single clear answer, GRPO has 342 and the base 328 (p = 0.04).
+- **The setup matters.** The same base model got 329 of the 378 with Hugging Face generation, so
+  scores from different setups should not be compared.
+- **GRPO broke down.** After about step 130 of 187 the reward fell to zero. The checkpoint was chosen on
+  the 183 validation questions, where steps 20 to 120 are all close to the base model.
+
+In the earlier Hugging Face setup, SFT on FinCoT reasoning scored below the base model on the same 378
+questions: base 329 (87.0%), v1 checkpoint 306 (81.0%), SFT v2 309 (81.7%).
+
+All numbers: `results/v3/scores_2026-12-30.json`.
 
 ### v1 (kept for the record, not reliable)
 

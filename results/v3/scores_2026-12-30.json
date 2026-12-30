@@ -1,0 +1,131 @@
+{
+ "date": "2026-12-30",
+ "setup": "vLLM 0.15.1, bf16, greedy, 2,048 new tokens, Colab A100; test labels v3; all three models in the same setup. p: exact paired test against base.",
+ "note": "The same base model got 329/378 (337/412) earlier with Hugging Face generation, so only compare models inside one setup.",
+ "notebook": "https://colab.research.google.com/drive/1i4N7v24QDivRa_N_kPr7_SfGuW0zfxN2",
+ "test_clear_378": {
+  "strict": {
+   "base": {
+    "right": 321,
+    "accuracy": 0.8492,
+    "ci95": [
+     0.8096,
+     0.8818
+    ],
+    "only_base": 0,
+    "only_this": 0,
+    "p": 1
+   },
+   "grpo_step20": {
+    "right": 331,
+    "accuracy": 0.8757,
+    "ci95": [
+     0.8386,
+     0.9052
+    ],
+    "only_base": 11,
+    "only_this": 21,
+    "p": 0.1102
+   },
+   "sft_own_epoch1": {
+    "right": 328,
+    "accuracy": 0.8677,
+    "ci95": [
+     0.8298,
+     0.8982
+    ],
+    "only_base": 13,
+    "only_this": 20,
+    "p": 0.2962
+   }
+  },
+  "ignoring_sign": {
+   "base": {
+    "right": 325
+   },
+   "grpo_step20": {
+    "right": 335,
+    "p": 0.0987
+   },
+   "sft_own_epoch1": {
+    "right": 330,
+    "p": 0.4583
+   }
+  },
+  "cut_off": {
+   "base": 10,
+   "grpo_step20": 5,
+   "sft_own_epoch1": 9
+  }
+ },
+ "test_all_412": {
+  "strict": {
+   "base": {
+    "right": 328,
+    "accuracy": 0.7961,
+    "ci95": [
+     0.7546,
+     0.8322
+    ],
+    "only_base": 0,
+    "only_this": 0,
+    "p": 1
+   },
+   "grpo_step20": {
+    "right": 342,
+    "accuracy": 0.8301,
+    "ci95": [
+     0.7908,
+     0.8633
+    ],
+    "only_base": 13,
+    "only_this": 27,
+    "p": 0.0385
+   },
+   "sft_own_epoch1": {
+    "right": 335,
+    "accuracy": 0.8131,
+    "ci95": [
+     0.7726,
+     0.8478
+    ],
+    "only_base": 15,
+    "only_this": 22,
+    "p": 0.324
+   }
+  },
+  "ignoring_sign": {
+   "base": {
+    "right": 332
+   },
+   "grpo_step20": {
+    "right": 346,
+    "p": 0.0336
+   },
+   "sft_own_epoch1": {
+    "right": 339,
+    "p": 0.281
+   }
+  }
+ },
+ "validation_183_strict_right": {
+  "base": 154,
+  "grpo": {
+   "step20": 159,
+   "step40": 155,
+   "step60": 152,
+   "step80": 158,
+   "step100": 157,
+   "step120": 156,
+   "step140": 75,
+   "step160": 29,
+   "step180": 3,
+   "step187": 0
+  },
+  "sft_own": {
+   "epoch1": 157,
+   "epoch2": 156,
+   "epoch3": 154
+  }
+ }
+}
