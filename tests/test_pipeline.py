@@ -19,6 +19,9 @@ import utils
 
 pipeline = importlib.import_module("01_data_pipeline")
 relabel  = importlib.import_module("01b_labels_v3")
+own      = importlib.import_module("05_own_answers")
+compare  = importlib.import_module("06_compare")
+generate = importlib.import_module("04_generate")
 grpo     = importlib.import_module("03_grpo_train")
 
 
@@ -141,6 +144,33 @@ class Scoring(unittest.TestCase):
     def test_context_is_never_cut(self):
         text = utils.build_messages({"context": "x" * 9000, "question": "q"})[1]["content"]
         self.assertIn("x" * 9000, text)
+
+
+class OwnAnswers(unittest.TestCase):
+    def row(self, i, attempt, answer="5", **more):
+        text = f"<think>try {attempt}</think><answer>{answer}</answer>"
+        return {"model": "base", "id": i, "attempt": attempt, "completion": text, "finished": True,
+                "clear": True, "prompt_tokens": 900, "new_tokens": 500, **utils.score_completion(text, "5"), **more}
+
+    def test_only_right_finished_answers_are_used(self):
+        rows = [self.row("easy", 0), self.row("easy", 1),
+                self.row("hard", 0, "7"), *(self.row("hard", a) for a in range(1, 6)),
+                self.row("never", 0, "7"), self.row("cut", 0, finished=False), self.row("long", 0, new_tokens=3500)]
+        picked = own.pick(rows)
+        self.assertEqual(sorted(r["id"] for r in picked), ["easy", "hard", "hard"])
+        self.assertTrue(all(r["correct"] for r in picked))
+        self.assertEqual(generate.needs_more(rows), {"hard", "never"})
+
+    def test_compare_and_choose(self):
+        rows = []
+        for m, wrong in (("base", 3), ("epoch1", 1), ("epoch2", 1)):
+            rows += [self.row(str(i), 0, "7" if i < wrong else "5", model=m) for i in range(10)]
+        self.assertEqual(compare.best_adapter(rows), "epoch1")
+        got = compare.compare(rows, True)["strict"]["epoch1"]
+        self.assertEqual((got["right"], got["only_base"], got["only_this"], got["p"]), (9, 0, 2, 0.5))
+        with self.assertRaises(ValueError):
+            compare.compare(rows[:-1], True)
+        self.assertAlmostEqual(compare.paired_p(26, 13), 0.053, places=3)
 
 
 class Rewards(unittest.TestCase):

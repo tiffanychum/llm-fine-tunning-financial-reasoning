@@ -84,6 +84,10 @@ def format_example(example: dict) -> dict | None:
 
     This matches Qwen3's native thinking output format AND our eval metric.
     """
+    if "completion" in example:        # the model's own answer, kept word for word
+        return {"messages": build_messages(example)
+                            + [{"role": "assistant", "content": example["completion"]}]}
+
     trace = example.get("reasoning_trace", "")
 
     think_match  = re.search(r"<think>(.*?)</think>",   trace, re.DOTALL)
@@ -213,8 +217,8 @@ def main(config_path: str, resume: bool = False):
             # eval_strategy="no" disables in-training eval (OOMs at seq=4096 without FA2)
             # Run 00_eval_qwen3.py after training instead.
             eval_strategy="no",
-            save_strategy="steps",
-            save_steps=t["save_steps"],
+            save_strategy=t.get("save_strategy", "steps"),
+            save_steps=t.get("save_steps", 500),
             save_total_limit=t["save_total_limit"],
             logging_steps=t["logging_steps"],
             output_dir=checkpoint_dir,
