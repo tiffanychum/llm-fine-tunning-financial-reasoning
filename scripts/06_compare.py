@@ -54,13 +54,21 @@ def best_adapter(rows: list[dict]) -> str:
     return max(strict, key=strict.get)
 
 
+def clear_win(rows: list[dict], name: str) -> bool:
+    s = compare(rows, True)["strict"][name]
+    return s["only_this"] > s["only_base"] and s["p"] < 0.05
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("file")
     p.add_argument("--json")
     p.add_argument("--best", action="store_true")
+    p.add_argument("--clear-win", metavar="NAME", help="exit 0 if NAME clearly beats base, else 1")
     args = p.parse_args()
     data = [json.loads(line) for line in open(args.file, encoding="utf-8")]
+    if args.clear_win:
+        sys.exit(0 if clear_win(data, args.clear_win) else 1)
     if args.best:
         print(best_adapter(data))
     else:

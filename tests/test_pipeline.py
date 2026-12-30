@@ -181,6 +181,18 @@ class Rewards(unittest.TestCase):
         texts = [f"<think>x</think><answer>{a}</answer>" for a in ("17.2", "17.5", "-17.14")] + ["<think>cut off"]
         self.assertEqual([round(r, 2) for r in reward(texts, ["17.14"] * 4)], [1.0, 0.2, 0.2, 0.0])
 
+    def test_follow_up_is_skipped_only_after_a_clear_win(self):
+        def rows(only_base, only_new):
+            out = []
+            for n in range(100):
+                for model, wrong in (("base", n < only_new), ("grpo", 50 <= n < 50 + only_base)):
+                    out.append({"model": model, "id": n, "clear": True, "finished": True, "new_tokens": 1,
+                                "error_type": "wrong" if wrong else "correct"})
+            return out
+        self.assertTrue(compare.clear_win(rows(2, 15), "grpo"))
+        self.assertFalse(compare.clear_win(rows(8, 12), "grpo"))
+        self.assertFalse(compare.clear_win(rows(15, 2), "grpo"))
+
     def test_only_questions_with_mixed_results_are_used(self):
         rows = [("always", [1, 1]), ("never", [0, 0, 0]), ("mixed", [1, 0, 1]), ("long", [1, 0])]
         probe = [{"id": i, "correct": bool(c), "prompt_tokens": 9000 if i == "long" else 900}

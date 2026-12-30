@@ -1,5 +1,5 @@
 """
-Picks the training examples from the model's own answers (made by 04_generate.py --own).
+Picks the training examples from the model's own answers (made by 04_generate.py --own or --probe).
 
 An answer is used only if it is right, finished, and fits in training. A question that the
 model always gets right gives 1 example; one that it sometimes gets wrong gives up to 2,
@@ -40,7 +40,8 @@ def pick(rows: list[dict], seed: int = 42) -> list[dict]:
 
 def main(path: str) -> None:
     rows = [json.loads(line) for line in open(path, encoding="utf-8")]
-    questions = {r["id"]: r for r in map(json.loads, open(DATA / "sft_train_v3.jsonl", encoding="utf-8"))}
+    questions = {r["id"]: r for name in ("sft_train_v3", "rl_raw_v3")
+                 for r in map(json.loads, open(DATA / f"{name}.jsonl", encoding="utf-8"))}
     chosen = pick(rows)
     with open(DATA / "sft_own_v3.jsonl", "w", encoding="utf-8") as f:
         for r in chosen:

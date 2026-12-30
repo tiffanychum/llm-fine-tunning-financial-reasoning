@@ -57,6 +57,8 @@ score)
     python scripts/04_generate.py --data data/processed/sft_test_v3.jsonl --out $WORK/test.jsonl --backup "$OUT" \
         --adapter "grpo=$CKPT/checkpoint-${BEST#step}"
     python scripts/06_compare.py $WORK/test.jsonl --json "$OUT/scores.json"
+    # A failure here must not keep the GPU on: the notebook gives it back after this stage
+    bash scripts/run_followup.sh || echo "FOLLOW-UP FAILED"
     ;;
 *) echo "unknown stage: $1"; exit 1 ;;
 esac
